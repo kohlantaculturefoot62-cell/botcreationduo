@@ -10141,6 +10141,7 @@ async def completer_duos_manquants(
 PENO_DIRECTIONS = ["gauche", "centre", "droite"]
 PENO_NB_TIRAGES = 100
 PENO_BUTS_QUALIF = 3
+PENO_TIR_POUR_AUTRE_ORGA_SEULEMENT = False   # True : seuls les orgas peuvent tirer pour quelqu'un d'autre
 PENO_DELAI_ANIM = 0.9   # secondes entre chaque image de l'animation
 PENO_EMOJI_DIR = {"gauche": "⬅️", "centre": "⬆️", "droite": "➡️"}
 SESSIONS_PENO = {}      # {salon_id: {"tirages": [...], "index": int, "scores": {uid: {...}}, "qualifies": [uid, ...], ...}}
@@ -10328,25 +10329,41 @@ async def penos(
 
 
 @bot.tree.command(name="tir", description="Tire un penalty ! Choisis ta direction.")
-@app_commands.describe(direction="Où tires-tu ?")
+@app_commands.describe(
+    direction="Où tires-tu ?",
+    pour="(Optionnel) Tirer pour quelqu'un d'autre : le tir et le score comptent pour lui"
+)
 @app_commands.choices(direction=[
     app_commands.Choice(name="⬅️ Gauche", value="gauche"),
     app_commands.Choice(name="⬆️ Centre", value="centre"),
     app_commands.Choice(name="➡️ Droite", value="droite"),
 ])
-async def tir(interaction: discord.Interaction, direction: app_commands.Choice[str]):
+async def tir(interaction: discord.Interaction, direction: app_commands.Choice[str], pour: discord.Member = None):
     cid = interaction.channel_id
     session = SESSIONS_PENO.get(cid)
     if not session:
         await interaction.response.send_message("❌ Pas de séance de penaltys en cours ici.", ephemeral=True)
         return
 
-    uid = interaction.user.id
+    tireur = interaction.user
+    cible = pour or tireur            # le joueur pour qui le tir compte
+    pour_soi = (cible.id == tireur.id)
+    if not pour_soi:
+        if cible.bot:
+            await interaction.response.send_message("❌ Tu ne peux pas tirer pour un bot.", ephemeral=True)
+            return
+        if PENO_TIR_POUR_AUTRE_ORGA_SEULEMENT and not est_orga_ou_admin(interaction):
+            await interaction.response.send_message("⛔ Seuls les orgas peuvent tirer pour quelqu'un d'autre.", ephemeral=True)
+            return
+
+    uid = cible.id
     if uid in session["qualifies"]:
-        await interaction.response.send_message("✅ Tu es déjà **qualifié**, tu n'as plus à tirer !", ephemeral=True)
+        qui = "Tu es déjà **qualifié**" if pour_soi else f"**{cible.display_name}** est déjà **qualifié**"
+        await interaction.response.send_message(f"✅ {qui}, plus besoin de tirer !", ephemeral=True)
         return
     if uid in session["en_cours"]:
-        await interaction.response.send_message("⏳ Ton tir est encore en cours !", ephemeral=True)
+        qui = "Ton tir est" if pour_soi else f"Le tir de **{cible.display_name}** est"
+        await interaction.response.send_message(f"⏳ {qui} encore en cours !", ephemeral=True)
         return
 
     sc = session["scores"].setdefault(uid, {"buts": 0, "tirs": 0})
@@ -10371,13 +10388,14 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
             session["qualifies"].append(uid)     # le rang de qualification est fixé ici, dans l'ordre des tirs
             qualifie_maintenant = True
     session["en_cours"].add(uid)
-    nom = interaction.user.display_name
+    nom = cible.display_name
+    texte_tireur = f"**{nom}**" if pour_soi else f"**{tireur.display_name}** (pour **{nom}**)"
     objectif = session["buts_qualif"]
 
     try:
         # Image 1 : le tireur s'élance, le gardien attend au centre
         await interaction.response.send_message(embed=discord.Embed(
-            description=f"⚽ **{nom}** pose le ballon et tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]} ...\n\n{_peno_but()}",
+            description=f"⚽ {texte_tireur} pose le ballon et tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]} ...\n\n{_peno_but()}",
             color=discord.Color.blue()
         ))
         await asyncio.sleep(PENO_DELAI_ANIM)
@@ -10385,7 +10403,7 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
         # Image 2 : plongeon du gardien
         try:
             await interaction.edit_original_response(embed=discord.Embed(
-                description=f"⚽ **{nom}** tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n🧤 **Le gardien plonge à {dir_gardien}** {PENO_EMOJI_DIR[dir_gardien]} !\n\n{_peno_but(dir_gardien)}",
+                description=f"⚽ {texte_tireur} tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n🧤 **Le gardien plonge à {dir_gardien}** {PENO_EMOJI_DIR[dir_gardien]} !\n\n{_peno_but(dir_gardien)}",
                 color=discord.Color.blue()
             ))
         except discord.HTTPException:
@@ -10400,7 +10418,7 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
         try:
             await interaction.edit_original_response(embed=discord.Embed(
                 description=(
-                    f"⚽ **{nom}** tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n"
+                    f"⚽ {texte_tireur} tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n"
                     f"🧤 Le gardien a plongé à **{dir_gardien}** {PENO_EMOJI_DIR[dir_gardien]}\n\n"
                     f"{_peno_but(dir_gardien, dir_tir)}\n\n{titre}\n"
                     f"📊 {nom} : **{sc['buts']}/{objectif}** but{_peno_s(sc['buts'])} pour se qualifier ({sc['tirs']} tir{_peno_s(sc['tirs'])})"
@@ -10417,14 +10435,14 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
         rang = session["qualifies"].index(uid) + 1
         alerte = ""
         try:
-            alerte = await _peno_passer_en_lecture_seule(interaction.channel, interaction.user)
+            alerte = await _peno_passer_en_lecture_seule(interaction.channel, cible)
         except Exception as e:
             alerte = f"⚠️ Impossible de verrouiller le salon : {e}"
         try:
             await interaction.channel.send(embed=discord.Embed(
                 title=f"🏆 {nom} EST QUALIFIÉ !",
                 description=(
-                    f"{interaction.user.mention} a marqué **{objectif} penalty{'s' if objectif > 1 else ''}** "
+                    f"{cible.mention} a marqué **{objectif} penalty{'s' if objectif > 1 else ''}** "
                     f"en {sc['tirs']} tir{_peno_s(sc['tirs'])} : **qualifié n°{rang}** !\n"
                     "🔒 Son accès à ce salon passe en **lecture seule**."
                     + (f"\n\n{alerte}" if alerte else "")
