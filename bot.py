@@ -2181,11 +2181,6 @@ async def lancer_epreuve(
     nom_categorie: str = None,
     mode_affichage: app_commands.Choice[str] = None
 ):
-    # Escape game « La boîte à chaussures » : tapé sans option dans un salon boite-equipe-N
-    if not candidat and not salon_cible and not nom_categorie and boite_team_of_channel(interaction.channel_id)[1]:
-        await boite_lancer_depuis_salon(interaction)
-        return
-
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
 
@@ -10134,1031 +10129,313 @@ async def completer_duos_manquants(
     await interaction.followup.send(msg, ephemeral=True)
 
 # ========================================================
-# ESCAPE GAME : LA BOÎTE À CHAUSSURES (ATTENTION : contient les solutions)
-# Images objet_1.png ... objet_9.png dans le même dossier que bot.py
+# PENALTYS : SÉANCE DE TIRS AU BUT RAPIDE AVEC QUALIFICATION
 #
-# Chaque équipe a son propre chrono : on la lance quand on veut, le jour qu'on veut,
-# en tapant /lancer_epreuve (sans option) dans son salon boite-equipe-N.
-# /boite_demo, tapé dans le salon d'une équipe, y lance une mini-partie d'entraînement.
+# /penos action:Démarrer (orga) : tire au sort d'avance 100 plongeons du gardien (gauche / centre / droite).
+# /tir direction:... (candidats) : chaque tir utilise le plongeon suivant de la liste.
+#   Gardien du bon côté = penalty raté, sinon = penalty réussi.
+# Un candidat qui marque 3 penaltys (réglable) est QUALIFIÉ : il passe en lecture seule dans le salon
+# (son rôle perso + lui-même ne peuvent plus écrire) et ne peut plus tirer.
+# /penos action:Rouvrir rend l'écriture aux qualifiés. Séance gardée en mémoire (perdue si le bot redémarre).
 # ========================================================
-from pathlib import Path
-
-# ---------------------------------------------------------------- RÉGLAGES
-BOITE_NB_EQUIPES = 6
-BOITE_DUREE = 60 * 60          # durée d'une partie (secondes)
-BOITE_SEUIL_CARTE = 40 * 60    # sans dépôt de l'équipe à ce moment : objet 9
-BOITE_COOLDOWN = 2 * 60        # attente après une mauvaise réponse
-BOITE_DEMO_DUREE = 10 * 60     # durée du tutoriel
-BOITE_DEMO_COOLDOWN = 15       # attente après une mauvaise réponse (tutoriel)
-BOITE_NOM_CATEGORIE = "📦 LA BOÎTE À CHAUSSURES"
-BOITE_PREFIXE_ROLE = "Boîte Équipe"
-
-BOITE_BASE = Path(__file__).resolve().parent
-BOITE_STATE_FILE = BOITE_BASE / "boite_state.json"
-BOITE_OBJETS_DIR = BOITE_BASE   # objet_1.png ... objet_9.png à côté de bot.py
-
-# ---------------------------------------------------------------- CONTENU : VRAIE PARTIE
-BOITE_ENIGMES = {
-    1: "Quarante ans avant que les cartons existent, je fus le premier à qui l'on montra la sortie dans un Mondial.",
-    2: "J'ai gardé la même cage pendant un quart de siècle, et j'ai arrêté un penalty à quarante-cinq ans, sur la terre des tsars.",
-    3: "On m'a confié la première fête sans oser l'appeler Coupe du monde, car l'on n'y jouait que quatre-vingts minutes.",
-    4: "J'ai encaissé un penalty avant même d'avoir touché le ballon, et j'ai quand même soulevé la coupe chez moi.",
-    5: "Mon prix a fait de moi le premier million, mais celui qui m'a vendu jurait que je valais 999 999.",
-    6: "Mon championnat a disparu, mon pays aussi d'une certaine façon, et pourtant j'ai soulevé une coupe d'Europe.",
-    7: "Onze secondes m'ont suffi, dans le seul match d'un Mondial qui ne sert qu'à départager deux déçus.",
-    8: "Sept fois roi d'Amérique du Sud, un record que personne n'a jamais égalé. On me surnomme d'ailleurs le Roi des Coupes.",
-}
-
-# Réponses acceptées : l'un des mots-clés suffit (accents, casse et ponctuation ignorés)
-BOITE_REPONSES = {
-    1: ["galindo"],
-    2: ["hadary", "hadari"],
-    3: ["chine", "china"],
-    4: ["rfa", "allemagne", "west germany", "germany", "allemagne de l ouest"],
-    5: ["francis"],
-    6: ["magdebourg", "magdeburg"],
-    7: ["sukur", "hakan"],
-    8: ["independiente"],
-}
-
-# Réponses affichées dans le récap (/boite_recap)
-BOITE_REPONSES_AFFICHAGE = {
-    1: "Plácido Galindo (Pérou), premier expulsé de l'histoire de la Coupe du monde, en 1930",
-    2: "Essam El-Hadary (Égypte), penalty arrêté à 45 ans au Mondial 2018 en Russie",
-    3: "La Chine, hôte du premier Mondial féminin en 1991 (matchs de 80 minutes)",
-    4: "La RFA (Allemagne de l'Ouest), championne du monde 1974 à domicile",
-    5: "Trevor Francis, premier transfert à 1 million de livres (Brian Clough parlait de 999 999)",
-    6: "Le 1. FC Magdebourg (RDA), vainqueur de la Coupe des coupes 1974",
-    7: "Hakan Şükür (Turquie), but après 11 secondes dans le match pour la 3e place en 2002",
-    8: "Independiente (Argentine), 7 Copa Libertadores",
-}
-
-# Réponses refusées même si elles contiennent un mot-clé accepté
-BOITE_REFUS = {
-    4: ["rda", "ddr", "east germany", "allemagne de l est", "democratique"],
-}
-
-# Texte de secours si l'image objet_N.png est absente
-BOITE_OBJETS = {
-    1: ("Un bout de billet", "L'encre a bavé. Il ne reste qu'une seule ligne lisible.\n\n**Sa, ..05. Anstoß 15.30 Uhr**"),
-    2: ("Une facture d'imprimeur",
-        "Druckerei Hoffmann & Sohn\nRechnung Nr. 2214\nDatum : 12.05.1992\n"
-        "400 T-Shirts, Aufdruck « MEISTER 92 », weiß, Gr. S-XXL ....... 3 840,00 DM\n"
-        "Auftrag storniert am 18.05.1992\nStornogebühr 30 % ....... 1 152,00 DM"),
-    3: ("Une page de carnet de journaliste",
-        "38.   ST\n15.30\n61' 1:0\n65' 1:1 A.K.\n82' 2:1\n"
-        "76' B. sur W. dans la surface. B. ne siffle pas.\n"
-        "Le banc se lève. Tribune debout, tout le stade a vu.\nMeister\n25 000, guichets fermés"),
-    4: ("Une page d'agenda",
-        "Samstag\n15.30 Abfahrt Bus 7.00 Uhr\n20.00 Empfang\n\nSonntag\nMutter anrufen\n\nMontag\nnichts"),
-    5: ("Une lettre à la fédération",
-        "Deutscher Fußball-Bund\nSchiedsrichter-Ausschuss\nMitglied Nr. 1899\n\nMessieurs,\n"
-        "J'étais dans le bloc visiteurs samedi dernier. Vingt-cinq mille personnes ont vu la même chose "
-        "que moi à la 76e minute. Une seule ne l'a pas vue, et c'est celle qui portait le sifflet.\n"
-        "Je ne demande pas que l'on rejoue quoi que ce soit. Je demande que quelqu'un, chez vous, écrive "
-        "noir sur blanc ce qui s'est passé dans cette surface de réparation.\n"
-        "J'ai cinquante-quatre ans. J'attends celle-ci depuis 1959.\nSignature illisible"),
-    6: ("Une note d'hôtel",
-        "Hotel Am Strom\nWarnemünde\nGruppe, 42 Personen\nAnreise : Sa. — Abreise : So.\n"
-        "21 Doppelzimmer ....... 1 890,00 DM\nFrühstück 42 Pers. ....... 336,00 DM\n"
-        "Sektempfang, bestellt ....... 420,00 DM\n"
-        "Vermerk : Zimmer nicht belegt. Abreise Sa. 19.00 Uhr. Sektempfang nicht abgenommen. Keine Erstattung."),
-    7: ("Un sous-bock",
-        "Rond, gondolé par l'humidité, une auréole de bière a mangé un coin. "
-        "Au dos, quatre mots au feutre, tracés d'un seul geste.\n\n**Lebbe geht weider**"),
-    8: ("Un bon de traiteur",
-        "Agrafé à un bouchon de mousseux et à un bout de muselet tordu.\n\n"
-        "Party-Service Wagner\nLieferung : Sa., 15.00 Uhr\nOrt : Parkplatz Ostseestadion, Reisebus\n"
-        "60 Fl. Sekt, gekühlt ....... 540,00 DM\n100 Sektgläser, Leihgabe ....... 80,00 DM\n"
-        "Rücknahme Gläser : So. — 100 Stück, unbenutzt."),
-    9: ("Une carte postale", "Postée de Rostock le lundi suivant. Deux mots au dos :\n\n**« nie wieder »**"),
-}
-
-BOITE_SOLUTION = (
-    "Samedi 16 mai 1992, Ostseestadion de Rostock.\n"
-    "Hansa Rostock 2 - 1 Eintracht Francfort.\n"
-    "38e et dernière journée, 25 000 spectateurs, guichets fermés.\n"
-    "La boîte appartient à un supporter de Francfort."
-)
-
-# Clés de correction de la fiche finale
-BOITE_CORRIGE = {
-    "jour": "16", "mois": ["mai", "05", "5", "may"], "annee": ["1992", "92"],
-    "stade": ["ostsee"],
-    "equipe_a": ["rostock", "hansa"], "equipe_b": ["francfort", "frankfurt", "eintracht"],
-    "score": ("2", "1"),
-    "supporter_ok": ["francfort", "frankfurt", "eintracht"], "supporter_ko": ["rostock", "hansa"],
-}
-
-# ---------------------------------------------------------------- CONTENU : TUTORIEL
-BOITE_DEMO_ENIGMES = {
-    1: "Je suis le pays qui a remporté la toute première Coupe du monde, en 1930, à domicile.",
-    2: "Je suis la ville où se trouve le Stade de France.",
-}
-BOITE_DEMO_REPONSES = {
-    1: ["uruguay"],
-    2: ["saint denis", "st denis"],
-}
-BOITE_DEMO_OBJETS = {
-    1: ("Un ticket déchiré",
-        "Coupe du Monde de la FIFA, FINALE\nDimanche 12 juillet 1998, 21h00\nStade de France\nTribune Nord, rang 14"),
-    2: ("Une coupure de journal",
-        "« Deux têtes de Zidane, puis Petit au bout du temps additionnel. Le Brésil n'a rien vu venir. »\n"
-        "Dans la marge, griffonné au stylo : **3 - 0**\n"
-        "Une écharpe bleu-blanc-rouge était glissée dans le journal."),
-}
-BOITE_DEMO_REPONSES_AFFICHAGE = {
-    1: "L'Uruguay, vainqueur de la première Coupe du monde en 1930, à domicile",
-    2: "Saint-Denis",
-}
-BOITE_DEMO_SOLUTION = (
-    "Dimanche 12 juillet 1998, Stade de France (Saint-Denis).\n"
-    "France 3 - 0 Brésil, finale de la Coupe du monde.\n"
-    "La boîte appartient à un supporter de l'équipe de France."
-)
-BOITE_DEMO_CORRIGE = {
-    "jour": "12", "mois": ["juillet", "07", "7", "july"], "annee": ["1998", "98"],
-    "stade": ["stadedefrance", "saintdenis"],
-    "equipe_a": ["france"], "equipe_b": ["bresil", "brazil"],
-    "score": ("3", "0"),
-    "supporter_ok": ["france"], "supporter_ko": ["bresil", "brazil"],
-}
-
-# ---------------------------------------------------------------- ÉTAT (une partie par équipe)
-def boite_new_state():
-    return {"orga_channel": None, "category": None, "demo_channel": None, "teams": {}}
-
-
-def boite_new_team(channel_id, role_id, salon_existant=False):
-    return {"channel": channel_id, "role": role_id, "tuto": False, "salon_existant": salon_existant,
-            "start": None, "ended": False, "carte_sent": False,
-            "solved": {}, "locked_until": 0, "fiche": None}
-
-
-def boite_load_state():
-    """Charge l'état ; repart de zéro si le fichier est absent ou corrompu. Compatible ancienne version."""
-    base = boite_new_state()
-    try:
-        data = json.loads(BOITE_STATE_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            for k in base:
-                if k in data:
-                    base[k] = data[k]
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
-    # Ancienne version : équipe « demo » séparée -> supprimée (le tutoriel se joue dans le salon de l'équipe)
-    base["teams"] = {n: t for n, t in base["teams"].items() if not t.get("demo")}
-    for t in base["teams"].values():
-        t.pop("demo", None)
-        for k, v in boite_new_team(None, None).items():
-            t.setdefault(k, v)
-    return base
-
-
-boite_state = boite_load_state()
-
-
-def boite_save_state():
-    tmp = BOITE_STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(boite_state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(BOITE_STATE_FILE)  # écriture atomique
-
-
-def boite_team_of_channel(channel_id):
-    for n, t in boite_state["teams"].items():
-        if t["channel"] == channel_id:
-            return n, t
-    return None, None
-
-
-def boite_vraies_equipes():
-    return dict(boite_state["teams"])
-
-
-def boite_nom_equipe(n, t):
-    return f"Équipe {n} (tutoriel)" if t.get("tuto") else f"Équipe {n}"
-
-
-# Données selon le mode (vraie partie ou tutoriel)
-def boite_enigmes(t):
-    return BOITE_DEMO_ENIGMES if t.get("tuto") else BOITE_ENIGMES
-
-
-def boite_objets(t):
-    return BOITE_DEMO_OBJETS if t.get("tuto") else BOITE_OBJETS
-
-
-def boite_duree(t):
-    return BOITE_DEMO_DUREE if t.get("tuto") else BOITE_DUREE
-
-
-def boite_cooldown(t):
-    return BOITE_DEMO_COOLDOWN if t.get("tuto") else BOITE_COOLDOWN
-
-
-# ---------------------------------------------------------------- OUTILS
-def boite_norm(text: str) -> str:
-    text = unicodedata.normalize("NFD", (text or "").lower())
-    text = "".join(c for c in text if unicodedata.category(c) != "Mn")
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return f" {text.strip()} "
-
-
-def boite_contient(texte_norm: str, mot: str) -> bool:
-    """Mot entier, ou version collée (« west germany » ↔ « westgermany ») pour les mots longs."""
-    m = boite_norm(mot)
-    if m in texte_norm:
-        return True
-    colle = m.replace(" ", "")
-    return len(colle) > 4 and colle in texte_norm.replace(" ", "")
-
-
-def boite_reponse_ok(t: dict, num: int, texte: str) -> bool:
-    reponses = BOITE_DEMO_REPONSES if t.get("tuto") else BOITE_REPONSES
-    refus = {} if t.get("tuto") else BOITE_REFUS
-    if num not in reponses:
-        return False
-    tn = boite_norm(texte)
-    if any(boite_norm(r) in tn for r in refus.get(num, [])):
-        return False
-    return any(boite_contient(tn, k) for k in reponses[num])
-
-
-def boite_fmt_duree(sec: float) -> str:
-    sec = max(0, int(sec))
-    return f"{sec // 60:02d}:{sec % 60:02d}"
-
-
-def boite_restant(t):
-    return None if not t["start"] else boite_duree(t) - (time.time() - t["start"])
-
-
-def boite_temps_ecoule(t) -> bool:
-    r = boite_restant(t)
-    return t["ended"] or (r is not None and r <= 0)
-
-
-def boite_corriger_fiche(f: dict, demo=False) -> dict:
-    c = BOITE_DEMO_CORRIGE if demo else BOITE_CORRIGE
-    toks = boite_norm(f["date"]).split()
-    d = 2 if (c["jour"] in toks and any(m in toks for m in c["mois"]) and any(a in toks for a in c["annee"])) else 0
-
-    stade = boite_norm(f["stade"]).replace(" ", "")
-    s = 1 if any(k in stade for k in c["stade"]) else 0
-
-    eq = boite_norm(f["equipes"])
-    a = any(boite_contient(eq, k) for k in c["equipe_a"])
-    b_ = any(boite_contient(eq, k) for k in c["equipe_b"])
-    e = 2 if (a and b_) else 0
-
-    chiffres = re.findall(r"\d+", f["score"])
-    x, y = c["score"]
-    sc = 1 if chiffres in ([x, y], [y, x]) else 0
-
-    sup = boite_norm(f["supporter"])
-    bonus = 1 if (any(boite_contient(sup, k) for k in c["supporter_ok"])
-                  and not any(boite_contient(sup, k) for k in c["supporter_ko"])) else 0
-
-    return {"date": d, "stade": s, "equipes": e, "score": sc, "bonus": bonus, "total": d + s + e + sc + bonus}
-
-
-async def boite_get_channel(channel_id):
-    """Renvoie le salon ou None (ne lève jamais d'erreur)."""
-    if not channel_id:
-        return None
-    ch = bot.get_channel(channel_id)
-    if ch is None:
-        try:
-            ch = await bot.fetch_channel(channel_id)
-        except discord.HTTPException:
-            return None
-    return ch
-
-
-async def boite_envoyer_objet(channel, t: dict, n: int):
-    if channel is None:
-        return
-    titre, texte = boite_objets(t)[n]
-    embed = discord.Embed(title=f"Objet {n}. {titre}", description=texte, color=0xB08D57)
-    img = BOITE_OBJETS_DIR / f"objet_{n}.png"
-    if not t.get("tuto") and img.exists():
-        embed.set_image(url=f"attachment://{img.name}")
-        await channel.send(embed=embed, file=discord.File(img, filename=img.name))
-    else:
-        await channel.send(embed=embed)
-
-
-async def boite_envoyer(channel_id, contenu: str):
-    ch = await boite_get_channel(channel_id)
-    if ch:
-        try:
-            await ch.send(contenu[:2000])
-        except discord.HTTPException as e:
-            print(f"[boite] envoi impossible dans {channel_id} : {e!r}")
-
-
-async def boite_log_orga(message: str):
-    await boite_envoyer(boite_state["orga_channel"], message)
-
-
-def boite_remettre_a_zero(t):
-    t.update({"tuto": False, "start": None, "ended": False, "carte_sent": False,
-              "solved": {}, "locked_until": 0, "fiche": None})
-
-
-def boite_statut(t):
-    if t.get("tuto"):
-        return "pas joué"
-    if t.get("fiche"):
-        return "fiche"
-    if not t["start"]:
-        return "pas joué"
-    return "terminé" if boite_temps_ecoule(t) else "en cours"
-
-
-def boite_texte_classement():
+PENO_DIRECTIONS = ["gauche", "centre", "droite"]
+PENO_NB_TIRAGES = 100
+PENO_BUTS_QUALIF = 3
+PENO_DELAI_ANIM = 0.9   # secondes entre chaque image de l'animation
+PENO_EMOJI_DIR = {"gauche": "⬅️", "centre": "⬆️", "droite": "➡️"}
+SESSIONS_PENO = {}      # {salon_id: {"tirages": [...], "index": int, "scores": {uid: {...}}, "qualifies": [uid, ...], ...}}
+PENO_VERROUS = {}       # {salon_id: [{"cible": Role|Member, "avant": PermissionOverwrite}, ...]} pour pouvoir rouvrir
+
+
+def _peno_tirer_sequence(n: int = PENO_NB_TIRAGES) -> list:
+    return [random.choice(PENO_DIRECTIONS) for _ in range(n)]
+
+
+def _peno_but(gardien: str = None, ballon: str = None) -> str:
+    """Dessine les 3 zones du but. Sans option : gardien au centre qui attend."""
+    cases = []
+    for d in PENO_DIRECTIONS:
+        if gardien is None:
+            cases.append("🧍" if d == "centre" else "⬛")
+        elif ballon is not None and d == gardien == ballon:
+            cases.append("🧤⚽")
+        elif d == gardien:
+            cases.append("🧤")
+        elif d == ballon:
+            cases.append("⚽")
+        else:
+            cases.append("⬛")
+    return "🥅  " + "   ".join(cases)
+
+
+def _peno_s(n: int) -> str:
+    return "s" if n > 1 else ""
+
+
+def _peno_classement_texte(session: dict) -> str:
+    if not session["scores"]:
+        return "*Aucun tir pour l'instant.*"
+    qualifies = session["qualifies"]
+    # Qualifiés d'abord (dans l'ordre de qualification), puis les autres : plus de buts, moins de tirs
+    ordre = sorted(
+        session["scores"].items(),
+        key=lambda kv: (0, qualifies.index(kv[0])) if kv[0] in qualifies else (1, -kv[1]["buts"], kv[1]["tirs"])
+    )
     lignes = []
-    for n, t in boite_vraies_equipes().items():
-        f = t.get("fiche")
-        pts = f["points"]["total"] if f else -1
-        duree = (f["ts"] - t["start"]) if f else float("inf")
-        lignes.append((pts, duree, n, t))
-    lignes.sort(key=lambda x: (-x[0], x[1]))
-
-    out = ["**🏆 Classement : La boîte à chaussures** (temps compté depuis le lancement de chaque équipe)"]
-    rang = 0
-    for pts, duree, n, t in lignes:
-        f = t.get("fiche")
-        if f:
-            rang += 1
-            p = f["points"]
-            jour = datetime.datetime.fromtimestamp(t["start"]).strftime("%d/%m")
-            out.append(
-                f"{rang}. Équipe {n} : **{p['total']}/7** en {boite_fmt_duree(duree)} (joué le {jour}) "
-                f"· date {p['date']}, stade {p['stade']}, équipes {p['equipes']}, score {p['score']}, bonus {p['bonus']}"
-            )
-    for pts, duree, n, t in lignes:
-        if not t.get("fiche"):
-            statut = boite_statut(t)
-            libelle = {"pas joué": "pas encore jouée", "en cours": "partie en cours",
-                       "terminé": "terminée sans fiche (0)"}[statut]
-            out.append(f"– Équipe {n} : {libelle} · {len(t['solved'])} objet(s) ouvert(s)")
-    return "\n".join(out)
+    for uid, sc in ordre:
+        if uid in qualifies:
+            lignes.append(f"✅ **Qualifié n°{qualifies.index(uid) + 1}** — <@{uid}> ({sc['buts']} buts sur {sc['tirs']} tirs)")
+        else:
+            lignes.append(f"▫️ <@{uid}> — **{sc['buts']}** but{_peno_s(sc['buts'])} sur {sc['tirs']} tir{_peno_s(sc['tirs'])}")
+    return "\n".join(lignes)
 
 
-def boite_contexte(inter: discord.Interaction):
-    n, t = boite_team_of_channel(inter.channel_id)
-    if not t:
-        return None, None, "Utilise cette commande dans le salon de ton équipe."
-    if not t["start"]:
-        return None, None, "Votre partie n'a pas encore commencé. Un orga la lancera dans ce salon."
-    if boite_temps_ecoule(t):
-        return None, None, "Le temps est écoulé."
-    if t.get("fiche"):
-        return None, None, "Votre fiche est déposée, c'est fini pour vous."
-    return n, t, None
+async def _peno_passer_en_lecture_seule(channel, membre) -> str:
+    """Retire l'écriture au joueur dans ce salon : son rôle perso (nom = pseudo) ET lui-même.
+    Il garde la lecture. Renvoie '' si tout s'est bien passé, sinon un message d'avertissement."""
+    cibles = []
+    try:
+        role_perso = _trouver_role_perso_strict(membre)
+    except Exception:
+        role_perso = None
+    if role_perso:
+        cibles.append(role_perso)
+    cibles.append(membre)   # filet de sécurité : l'overwrite du membre l'emporte sur les rôles qui autoriseraient l'écriture
 
-
-def boite_overwrites_base(g: discord.Guild):
-    ow = {
-        g.default_role: discord.PermissionOverwrite(view_channel=False),
-        g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True,
-                                          embed_links=True, read_message_history=True),
-    }
-    role_orgas = discord.utils.get(g.roles, name=ROLE_ORGAS_NAME)
-    if role_orgas:
-        ow[role_orgas] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
-    return ow
-
-
-def boite_equipe_depuis(inter: discord.Interaction, equipe):
-    """Numéro donné, sinon l'équipe du salon actuel."""
-    if equipe is not None:
-        return str(equipe), boite_state["teams"].get(str(equipe))
-    n, t = boite_team_of_channel(inter.channel_id)
-    if t:
-        return n, t
-    return None, None
-
-
-# ---------------------------------------------------------------- LANCEMENT D'UNE ÉQUIPE
-def boite_texte_intro(t) -> str:
-    fin = int(t["start"] + boite_duree(t))
-    if t.get("tuto"):
-        return (
-            "🎓 **TUTORIEL : LA BOÎTE À CHAUSSURES**\n"
-            "C'est un entraînement : les énigmes sont faciles et rien ne compte. Le but est d'apprendre les commandes.\n\n"
-            "**1.** Tapez `/boite_enigmes` pour voir les énigmes.\n"
-            "**2.** Tapez `/boite_repondre`, choisissez `numero: 1` et écrivez votre réponse.\n"
-            f"   ↳ Essayez une **mauvaise** réponse exprès : toute l'équipe est bloquée {BOITE_DEMO_COOLDOWN} secondes "
-            f"(dans la vraie partie : {BOITE_COOLDOWN // 60} minutes).\n"
-            "   ↳ Une bonne réponse fait apparaître un **objet**. Lisez-le bien, les indices sont dedans.\n"
-            "**3.** Faites pareil avec l'énigme 2.\n"
-            "**4.** Avec les objets, trouvez le match et tapez `/boite_fiche` pour remplir la fiche finale.\n"
-            "   ↳ Le dépôt est **unique et définitif** : un bouton vous demande de confirmer.\n"
-            "**5.** `/boite_temps` donne le temps restant.\n\n"
-            "Dans la vraie partie : 8 énigmes, 1 heure, Internet autorisé, et un 9e objet surprise peut arriver.\n"
-            f"Fin du tutoriel <t:{fin}:R>."
-        )
-    return (
-        "📦 **LA BOÎTE À CHAUSSURES**\n"
-        "Un vieux supporter est mort. Dans son grenier, une boîte à chaussures avec huit objets, "
-        "tous du même après-midi de football. Retrouvez quel match il est allé voir.\n\n"
-        "• `/boite_enigmes` : liste des énigmes\n"
-        f"• `/boite_repondre` : ouvrir un objet (erreur = {BOITE_COOLDOWN // 60} min d'attente pour toute l'équipe)\n"
-        "• `/boite_fiche` : déposer votre fiche finale (un seul dépôt, définitif)\n"
-        "• `/boite_temps` : temps restant\n\n"
-        f"Fin de votre partie <t:{fin}:R> (à <t:{fin}:T>). Internet est autorisé. Bonne chance !"
-    )
-
-
-async def boite_demarrer(channel, t: dict, tuto: bool = False):
-    boite_remettre_a_zero(t)
-    t["tuto"] = tuto
-    t["start"] = time.time()
-    boite_save_state()
-    await channel.send(boite_texte_intro(t))
-
-
-async def boite_lancer_depuis_salon(interaction: discord.Interaction):
-    """Appelé par /lancer_epreuve dans un salon boite-equipe-N : lance la partie de cette équipe."""
-    n, t = boite_team_of_channel(interaction.channel_id)
-    tuto_remplace = False
-    if t.get("tuto"):
-        boite_remettre_a_zero(t)   # le tutoriel en cours laisse la place à la vraie partie
-        tuto_remplace = True
-    if t["start"] and not boite_temps_ecoule(t) and not t.get("fiche"):
-        r = boite_restant(t)
-        await interaction.response.send_message(
-            f"La partie de l'équipe {n} est déjà en cours (reste {boite_fmt_duree(r)}).", ephemeral=True)
-        return
-    if t["start"]:
-        await interaction.response.send_message(
-            f"L'équipe {n} a déjà joué. Pour la faire rejouer : `/boite_reset equipe:{n}`, puis relance.", ephemeral=True)
-        return
-
-    role = interaction.guild.get_role(t["role"]) if t.get("role") else None
-    joueurs = [m for m in role.members if not m.bot] if role else []
-    await boite_demarrer(interaction.channel, t)
-    msg = f"🚀 Partie de l'équipe {n} lancée" + ("." if t.get("salon_existant") else f" ({len(joueurs)} joueur(s)).")
-    if tuto_remplace:
-        msg += "\nLe tutoriel en cours a été arrêté."
-    if not joueurs and not t.get("salon_existant"):
-        msg += "\n⚠️ Personne n'a le rôle de cette équipe : utilise `/boite_assigner`."
-    await interaction.response.send_message(msg, ephemeral=True)
-    fin = int(t["start"] + BOITE_DUREE)
-    await boite_log_orga(f"⏱️ **Équipe {n}** lancée par {interaction.user.display_name}. Fin à <t:{fin}:T>.")
-
-
-# ---------------------------------------------------------------- FICHE
-class BoiteConfirmation(discord.ui.View):
-    def __init__(self, equipe, fiche):
-        super().__init__(timeout=180)
-        self.equipe, self.fiche = equipe, fiche
-
-    @discord.ui.button(label="Envoyer définitivement", style=discord.ButtonStyle.danger)
-    async def ok(self, inter: discord.Interaction, button: discord.ui.Button):
-        t = boite_state["teams"].get(self.equipe)
-        if not t or t.get("fiche") or not t["start"] or boite_temps_ecoule(t):
-            await inter.response.edit_message(content="Dépôt impossible (déjà déposé ou temps écoulé).", view=None)
-            self.stop()
-            return
-        ts = time.time()
-        pts = boite_corriger_fiche(self.fiche, demo=t.get("tuto"))
-        t["fiche"] = {**self.fiche, "ts": ts, "points": pts, "par": inter.user.display_name}
-        t["carte_sent"] = True
-        boite_save_state()
-        duree = boite_fmt_duree(ts - t["start"])
-        await inter.response.edit_message(content="📨 Fiche envoyée.", view=None)
-
-        if t.get("tuto"):
-            await inter.channel.send(
-                f"📨 **Fiche déposée** en {duree}. Score d'entraînement : **{pts['total']}/7** "
-                f"(date {pts['date']}/2, stade {pts['stade']}/1, équipes {pts['equipes']}/2, score {pts['score']}/1, "
-                f"bonus supporter {pts['bonus']}/1).\n\n**Solution du tutoriel**\n{BOITE_DEMO_SOLUTION}\n\n"
-                "Vous êtes prêts pour la vraie partie !"
-            )
-            boite_remettre_a_zero(t)
-            boite_save_state()
-            self.stop()
-            return
-
-        await inter.channel.send(f"📨 **Fiche déposée** en {duree}. C'est fini pour vous, merci d'avoir joué !")
-        f = self.fiche
-        await boite_log_orga(
-            f"📨 **Équipe {self.equipe}** dépose en {duree} (par {inter.user.display_name})\n"
-            f"Date : {f['date']} | Stade : {f['stade']} | Équipes : {f['equipes']} | Score : {f['score']} | Supporter : {f['supporter']}\n"
-            f"Correction auto : **{pts['total']}/7** (date {pts['date']}, stade {pts['stade']}, équipes {pts['equipes']}, "
-            f"score {pts['score']}, bonus {pts['bonus']})"
-        )
-        self.stop()
-
-    @discord.ui.button(label="Je continue de chercher", style=discord.ButtonStyle.secondary)
-    async def non(self, inter: discord.Interaction, button: discord.ui.Button):
-        await inter.response.edit_message(content="Dépôt annulé, vous pouvez continuer.", view=None)
-        self.stop()
-
-
-class BoiteFicheModal(discord.ui.Modal, title="Fiche finale"):
-    date = discord.ui.TextInput(label="Date exacte du match", placeholder="JJ/MM/AAAA", max_length=40)
-    stade = discord.ui.TextInput(label="Stade", max_length=100)
-    equipes = discord.ui.TextInput(label="Les deux équipes", placeholder="Équipe A - Équipe B", max_length=150)
-    score = discord.ui.TextInput(label="Score", placeholder="X - Y", max_length=20)
-    supporter = discord.ui.TextInput(label="Le supporter soutenait quelle équipe ?", max_length=100)
-
-    async def on_submit(self, inter: discord.Interaction):
-        n, t, erreur = boite_contexte(inter)
-        if erreur:
-            await inter.response.send_message(erreur, ephemeral=True)
-            return
-        fiche = {"date": str(self.date), "stade": str(self.stade), "equipes": str(self.equipes),
-                 "score": str(self.score), "supporter": str(self.supporter)}
-        recap = (
-            "**Relisez bien, le dépôt est unique et définitif.**\n"
-            f"Date : {fiche['date']}\nStade : {fiche['stade']}\nÉquipes : {fiche['equipes']}\n"
-            f"Score : {fiche['score']}\nSupporter : {fiche['supporter']}"
-        )
-        await inter.response.send_message(recap, view=BoiteConfirmation(n, fiche), ephemeral=True)
-
-
-# ---------------------------------------------------------------- COG
-class BoiteCog(commands.Cog):
-    def __init__(self, bot_: commands.Bot):
-        self.bot = bot_
-
-    async def cog_load(self):
-        if not self.tick.is_running():
-            self.tick.start()
-
-    async def cog_unload(self):
-        self.tick.cancel()
-
-    # ---------------------------------------------------------- minuterie (chaque équipe à son rythme)
-    @tasks.loop(seconds=5)
-    async def tick(self):
-        for n, t in list(boite_state["teams"].items()):
-            if not t["start"] or t["ended"]:
-                continue
-            try:
-                ecoule = time.time() - t["start"]
-
-                if not t.get("tuto") and not t["carte_sent"] and ecoule >= BOITE_SEUIL_CARTE:
-                    t["carte_sent"] = True
-                    boite_save_state()
-                    if not t.get("fiche"):
-                        ch = await boite_get_channel(t["channel"])
-                        if ch:
-                            await ch.send("📬 **40 minutes sans dépôt. Un neuvième objet vient d'arriver...**")
-                            await boite_envoyer_objet(ch, t, 9)
-                        await boite_log_orga(f"📬 Objet 9 (carte postale) envoyé à l'équipe {n}.")
-
-                if ecoule >= boite_duree(t):
-                    t["ended"] = True
-                    boite_save_state()
-                    if t.get("tuto"):
-                        boite_remettre_a_zero(t)
-                        boite_save_state()
-                        await boite_envoyer(t["channel"], "⏱️ **Fin du tutoriel.**\n\n**Solution**\n" + BOITE_DEMO_SOLUTION
-                                            + "\n\nVous êtes prêts pour la vraie partie !")
-                        continue
-                    if t.get("fiche"):
-                        await boite_envoyer(t["channel"], "⏱️ Temps écoulé. Votre fiche est bien déposée.")
-                    else:
-                        await boite_envoyer(t["channel"], "⏱️ **Temps écoulé.** Vous n'avez pas déposé de fiche.")
-                    await boite_log_orga(f"🏁 **Équipe {n}** a terminé.\n\n" + boite_texte_classement())
-            except Exception as e:  # ne jamais laisser la boucle mourir
-                print(f"[boite] erreur tick équipe {n} : {e!r}")
-
-    @tick.before_loop
-    async def avant_tick(self):
-        await self.bot.wait_until_ready()
-
-    # ---------------------------------------------------------- ORGAS
-    @app_commands.command(name="boite_setup", description="(Orga) Boîte à chaussures : efface tout et recrée les salons d'équipe à zéro")
-    @app_commands.describe(
-        nb_equipes="Nombre d'équipes à créer (6 par défaut)",
-        confirmer="Obligatoire si des équipes ont déjà joué : leurs résultats seront effacés",
-        ce_salon="Utiliser CE salon (déjà existant) comme salon d'une équipe, sans rien effacer"
-    )
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_setup(self, inter: discord.Interaction,
-                          nb_equipes: app_commands.Range[int, 1, 20] = BOITE_NB_EQUIPES,
-                          confirmer: bool = False, ce_salon: bool = False):
-        await inter.response.defer(ephemeral=True)
-        g = inter.guild
-
-        if ce_salon:
-            await self._setup_ce_salon(inter)
-            return
-
-        # Protection : ne pas effacer par erreur des parties déjà jouées
-        joue = [n for n, t in boite_state["teams"].items() if t.get("start") and not t.get("tuto")]
-        if joue and not confirmer:
-            await inter.followup.send(
-                f"⚠️ L'équipe/les équipes {', '.join(joue)} ont déjà joué. `/boite_setup` efface **tout** "
-                "(salons, rôles, résultats). Pour continuer quand même : `/boite_setup confirmer: True`.",
-                ephemeral=True)
-            return
-
-        # 1. Tout supprimer : ce que la sauvegarde connaît + tout ce qui porte les noms du jeu
-        salons_existants = {t["channel"] for t in boite_state["teams"].values() if t.get("salon_existant")}
-        a_supprimer = {}
-        for t in boite_state["teams"].values():
-            if not t.get("salon_existant"):
-                ch = g.get_channel(t["channel"])
-                if ch:
-                    a_supprimer[ch.id] = ch
-            r = g.get_role(t["role"]) if t.get("role") else None
-            if r:
-                a_supprimer[r.id] = r
-        for cid in (boite_state.get("demo_channel"), boite_state.get("orga_channel"), boite_state.get("category")):
-            ch = g.get_channel(cid) if cid else None
-            if ch:
-                a_supprimer[ch.id] = ch
-        noms_salons = ("boite-orga", "boite-tutoriel")
-        for ch in g.channels:
-            if ch.id in salons_existants:
-                continue
-            if ch.name == BOITE_NOM_CATEGORIE or ch.name in noms_salons or ch.name.startswith("boite-equipe-"):
-                a_supprimer[ch.id] = ch
-        for r in g.roles:
-            if r.name.startswith(BOITE_PREFIXE_ROLE + " "):
-                a_supprimer[r.id] = r
-
-        echecs = 0
-        # Les salons d'abord, la catégorie et les rôles ensuite
-        ordre = sorted(a_supprimer.values(), key=lambda o: (isinstance(o, discord.Role), isinstance(o, discord.CategoryChannel)))
-        for obj in ordre:
-            try:
-                await obj.delete(reason="Boîte à chaussures : remise à zéro (/boite_setup)")
-            except discord.NotFound:
-                pass
-            except discord.HTTPException:
-                echecs += 1
-
-        boite_state.clear()
-        boite_state.update(boite_new_state())
-        boite_save_state()
-
-        # 2. Tout recréer
-        role_spec = discord.utils.get(g.roles, name=ROLE_SPECTATEURS_NAME)
+    erreurs = []
+    for cible in cibles:
         try:
-            cat = await g.create_category(BOITE_NOM_CATEGORIE, overwrites=boite_overwrites_base(g))
-            boite_state["category"] = cat.id
-            orga = await g.create_text_channel("boite-orga", category=cat, overwrites=boite_overwrites_base(g))
-            boite_state["orga_channel"] = orga.id
-            boite_save_state()
+            actuel = channel.overwrites_for(cible)
+            allow, deny = actuel.pair()
+            avant = discord.PermissionOverwrite.from_pair(allow, deny)
+            actuel.update(
+                view_channel=True,
+                read_message_history=True,
+                send_messages=False,
+                send_messages_in_threads=False,
+                create_public_threads=False,
+                create_private_threads=False,
+                add_reactions=False,
+                send_voice_messages=False,
+            )
+            await channel.set_permissions(cible, overwrite=actuel, reason="Penaltys : joueur qualifié (lecture seule)")
+            PENO_VERROUS.setdefault(channel.id, []).append({"cible": cible, "avant": avant})
         except discord.Forbidden:
-            await inter.followup.send("❌ Le bot n'a pas le droit **Gérer les salons**. Donne-le-lui dans les rôles du serveur.", ephemeral=True)
-            return
+            erreurs.append("permission refusée (le bot doit pouvoir gérer les salons/rôles)")
+            break
+        except discord.HTTPException as e:
+            erreurs.append(str(e))
+    return ("⚠️ Impossible de verrouiller complètement le salon : " + " ; ".join(erreurs)) if erreurs else ""
 
-        crees, erreurs = [], []
-        for n in range(1, nb_equipes + 1):
-            try:
-                role = await g.create_role(name=f"{BOITE_PREFIXE_ROLE} {n}", reason="Escape game boîte à chaussures")
-            except discord.HTTPException:
-                erreurs.append(f"rôle de l'équipe {n}")
-                continue
-            ow = boite_overwrites_base(g)
-            ow[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True,
-                                                   read_message_history=True, use_application_commands=True)
-            if role_spec:
-                ow[role_spec] = discord.PermissionOverwrite(view_channel=True, read_message_history=True,
-                                                            send_messages=False, add_reactions=False)
-            try:
-                ch = await g.create_text_channel(f"boite-equipe-{n}", category=cat, overwrites=ow)
-            except discord.HTTPException:
-                erreurs.append(f"salon de l'équipe {n}")
-                continue
-            boite_state["teams"][str(n)] = boite_new_team(ch.id, role.id)
-            boite_save_state()
-            crees.append(ch.mention)
 
-        msg = f"🧹 Tout a été remis à zéro ({len(a_supprimer)} ancien(s) salon(s)/rôle(s) supprimé(s)"
-        msg += f", {echecs} n'ont pas pu l'être).\n" if echecs else ").\n"
-        msg += f"✅ Créé(s) : {', '.join(crees) or 'aucun'}\n"
-        if erreurs:
-            msg += (f"❌ Impossible de créer : {', '.join(erreurs)}. Le bot a besoin des droits **Gérer les rôles** et "
-                    "**Gérer les salons**, et son rôle doit être assez haut dans la liste des rôles.\n")
-        msg += ("1. `/boite_assigner` pour mettre les joueurs dans leur équipe.\n"
-                "2. `/boite_demo` dans le salon d'une équipe pour lui montrer le fonctionnement.\n"
-                "3. Le jour J, va dans le salon de l'équipe et tape `/lancer_epreuve` (sans option).\n"
-                f"Le salon {orga.mention} reçoit les réponses, dépôts et le classement.")
-        await inter.followup.send(msg, ephemeral=True)
-
-    async def _setup_ce_salon(self, inter: discord.Interaction):
-        """Un salon existant devient le salon d'une équipe (rien n'est effacé)."""
-        g = inter.guild
+async def _peno_rouvrir_ecriture(channel) -> int:
+    """Rend l'écriture aux joueurs verrouillés (restaure leurs anciens droits). Renvoie le nombre de cibles restaurées."""
+    verrous = PENO_VERROUS.pop(channel.id, [])
+    n = 0
+    for v in reversed(verrous):
         try:
-            cat = g.get_channel(boite_state["category"]) if boite_state["category"] else None
-            if not cat:
-                cat = await g.create_category(BOITE_NOM_CATEGORIE, overwrites=boite_overwrites_base(g))
-                boite_state["category"] = cat.id
-            orga = g.get_channel(boite_state["orga_channel"]) if boite_state["orga_channel"] else None
-            if not orga:
-                orga = await g.create_text_channel("boite-orga", category=cat, overwrites=boite_overwrites_base(g))
-                boite_state["orga_channel"] = orga.id
-        except discord.Forbidden:
-            await inter.followup.send("❌ Le bot n'a pas le droit **Gérer les salons**. Donne-le-lui dans les rôles du serveur.", ephemeral=True)
-            return
-
-        n_exist, t_exist = boite_team_of_channel(inter.channel_id)
-        if t_exist:
-            await inter.followup.send(f"Ce salon est déjà celui de l'équipe {n_exist}.", ephemeral=True)
-            return
-        n = 1
-        while str(n) in boite_state["teams"] and g.get_channel(boite_state["teams"][str(n)]["channel"]):
+            avant = v["avant"]
+            await channel.set_permissions(v["cible"], overwrite=(None if avant.is_empty() else avant),
+                                          reason="Penaltys : réouverture de l'écriture")
             n += 1
-        boite_state["teams"][str(n)] = boite_new_team(inter.channel_id, None, salon_existant=True)
-        boite_save_state()
-        await inter.followup.send(
-            f"✅ Ce salon est maintenant le salon de l'**équipe {n}**. Tous ceux qui voient ce salon jouent pour cette équipe "
-            "(pas besoin de `/boite_assigner`).\n"
-            "• `/boite_demo` ici pour le tutoriel\n• `/lancer_epreuve` ici (sans option) pour la vraie partie\n"
-            f"Le suivi orga arrive dans {orga.mention}.",
-            ephemeral=True,
+        except discord.HTTPException:
+            pass
+    return n
+
+
+@bot.tree.command(
+    name="penos",
+    description="(Orga) Séance de penaltys : démarrer, classement, arrêter, ou rouvrir l'écriture des qualifiés."
+)
+@app_commands.describe(
+    action="Que faire dans ce salon ?",
+    buts_pour_qualifier="Nombre de buts pour être qualifié (par défaut 3). Utilisé au démarrage.",
+    tirs_max="Nombre de tirs max par joueur (0 = illimité). Utilisé au démarrage."
+)
+@app_commands.choices(action=[
+    app_commands.Choice(name="▶️ Démarrer (tire 100 plongeons au sort)", value="demarrer"),
+    app_commands.Choice(name="📊 Classement", value="classement"),
+    app_commands.Choice(name="🛑 Arrêter (classement final)", value="arreter"),
+    app_commands.Choice(name="🔓 Rouvrir l'écriture des qualifiés", value="rouvrir"),
+])
+@app_commands.check(est_orga_ou_admin)
+async def penos(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    buts_pour_qualifier: app_commands.Range[int, 1, 20] = PENO_BUTS_QUALIF,
+    tirs_max: app_commands.Range[int, 0, 50] = 0
+):
+    cid = interaction.channel_id
+    session = SESSIONS_PENO.get(cid)
+    act = action.value if isinstance(action, app_commands.Choice) else action
+
+    if act == "rouvrir":
+        if not PENO_VERROUS.get(cid):
+            await interaction.response.send_message("ℹ️ Aucun joueur verrouillé dans ce salon.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        n = await _peno_rouvrir_ecriture(interaction.channel)
+        await interaction.followup.send(f"🔓 L'écriture est rouverte pour les qualifiés ({n} accès restauré{_peno_s(n)}).")
+        return
+
+    if act == "demarrer":
+        if session:
+            await interaction.response.send_message(
+                "⚠️ Une séance est déjà en cours ici. Arrête-la d'abord avec `/penos action:Arrêter`.", ephemeral=True)
+            return
+        SESSIONS_PENO[cid] = {
+            "tirages": _peno_tirer_sequence(),
+            "index": 0,
+            "buts_qualif": buts_pour_qualifier,
+            "tirs_max": tirs_max,
+            "scores": {},
+            "qualifies": [],
+            "en_cours": set()
+        }
+        limite = f"\n🎯 **{tirs_max} tir{_peno_s(tirs_max)}** maximum par joueur." if tirs_max else ""
+        embed = discord.Embed(
+            title="⚽ SÉANCE DE PENALTYS",
+            description=(
+                "Le gardien est prêt, ses plongeons sont tirés au sort !\n\n"
+                "▶️ Tape `/tir` et choisis ta direction : **gauche**, **centre** ou **droite**.\n"
+                "🧤 Si le gardien plonge du bon côté, le penalty est raté.\n\n"
+                f"🏆 **Marque {buts_pour_qualifier} penalty{'s' if buts_pour_qualifier > 1 else ''} pour te qualifier !** "
+                "Dès que c'est fait, ton accès à ce salon passe en **lecture seule**."
+                f"{limite}"
+            ),
+            color=discord.Color.gold()
         )
+        await interaction.response.send_message(embed=embed)
+        return
 
-    @app_commands.command(name="boite_assigner", description="(Orga) Boîte à chaussures : place des joueurs dans une équipe")
-    @app_commands.describe(equipe="Numéro d'équipe", joueur_1="Joueur", joueur_2="Joueur (optionnel)",
-                           joueur_3="Joueur (optionnel)", joueur_4="Joueur (optionnel)", joueur_5="Joueur (optionnel)")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_assigner(self, inter: discord.Interaction, equipe: app_commands.Range[int, 1, 20],
-                             joueur_1: discord.Member, joueur_2: discord.Member = None, joueur_3: discord.Member = None,
-                             joueur_4: discord.Member = None, joueur_5: discord.Member = None):
-        t = boite_state["teams"].get(str(equipe))
-        if not t:
-            await inter.response.send_message("Équipe inconnue. Lance `/boite_setup` avec assez d'équipes.", ephemeral=True)
-            return
-        if t.get("salon_existant"):
-            await inter.response.send_message(
-                f"L'équipe {equipe} joue dans un salon existant : tous ceux qui voient ce salon jouent, rien à assigner.",
-                ephemeral=True)
-            return
-        role = inter.guild.get_role(t["role"]) if t.get("role") else None
-        if not role:
-            await inter.response.send_message("Le rôle de cette équipe a disparu : relance `/boite_setup` pour le recréer.", ephemeral=True)
-            return
-        await inter.response.defer(ephemeral=True)
+    if not session:
+        await interaction.response.send_message("❌ Aucune séance de penaltys en cours ici.", ephemeral=True)
+        return
 
-        autres_roles = [inter.guild.get_role(x["role"]) for k, x in boite_vraies_equipes().items() if k != str(equipe)]
-        autres_roles = [r for r in autres_roles if r]
+    if act == "classement":
+        embed = discord.Embed(title="📊 CLASSEMENT PENALTYS", description=_peno_classement_texte(session), color=discord.Color.blue())
+        await interaction.response.send_message(embed=embed)
+        return
 
-        joueurs = {j.id: j for j in (joueur_1, joueur_2, joueur_3, joueur_4, joueur_5) if j and not j.bot}
-        ok, ko = [], []
-        for j in joueurs.values():
-            try:
-                a_retirer = [r for r in autres_roles if r in j.roles]
-                if a_retirer:
-                    await j.remove_roles(*a_retirer, reason="Changement d'équipe boîte")
-                await j.add_roles(role, reason="Escape game boîte à chaussures")
-                ok.append(j.mention)
-            except discord.HTTPException as e:
-                ko.append(f"{j.display_name} ({e.status})")
+    # arrêter
+    del SESSIONS_PENO[cid]
+    pied = ""
+    if PENO_VERROUS.get(cid):
+        pied = "\n\n🔒 Les qualifiés restent en lecture seule. `/penos action:Rouvrir` leur rend l'écriture."
+    embed = discord.Embed(title="🏁 FIN DE LA SÉANCE — CLASSEMENT FINAL",
+                          description=_peno_classement_texte(session) + pied, color=discord.Color.red())
+    await interaction.response.send_message(embed=embed)
 
-        msg = f"✅ Équipe {equipe} : {', '.join(ok) or 'personne'}"
-        if ko:
-            msg += f"\n❌ Échec : {', '.join(ko)} (vérifie que le rôle du bot est au-dessus de « {role.name} »)"
-        await inter.followup.send(msg, ephemeral=True)
 
-    @app_commands.command(name="boite_demo", description="(Orga) Boîte à chaussures : lance le tutoriel dans le salon de l'équipe")
-    @app_commands.describe(arreter="Arrêter le tutoriel en cours dans ce salon")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_demo(self, inter: discord.Interaction, arreter: bool = False):
-        n, t = boite_team_of_channel(inter.channel_id)
-        if not t:
-            await inter.response.send_message(
-                "Tape `/boite_demo` dans le salon `boite-equipe-N` de l'équipe à qui tu veux montrer le jeu.", ephemeral=True)
-            return
+@bot.tree.command(name="tir", description="Tire un penalty ! Choisis ta direction.")
+@app_commands.describe(direction="Où tires-tu ?")
+@app_commands.choices(direction=[
+    app_commands.Choice(name="⬅️ Gauche", value="gauche"),
+    app_commands.Choice(name="⬆️ Centre", value="centre"),
+    app_commands.Choice(name="➡️ Droite", value="droite"),
+])
+async def tir(interaction: discord.Interaction, direction: app_commands.Choice[str]):
+    cid = interaction.channel_id
+    session = SESSIONS_PENO.get(cid)
+    if not session:
+        await interaction.response.send_message("❌ Pas de séance de penaltys en cours ici.", ephemeral=True)
+        return
 
-        if arreter:
-            if t.get("tuto"):
-                boite_remettre_a_zero(t)
-                boite_save_state()
-                await inter.channel.send("🛑 Tutoriel arrêté par un orga.\n\n**Solution**\n" + BOITE_DEMO_SOLUTION)
-                await inter.response.send_message("Tutoriel arrêté. L'équipe est prête pour la vraie partie.", ephemeral=True)
-            else:
-                await inter.response.send_message("Aucun tutoriel en cours dans ce salon.", ephemeral=True)
-            return
+    uid = interaction.user.id
+    if uid in session["qualifies"]:
+        await interaction.response.send_message("✅ Tu es déjà **qualifié**, tu n'as plus à tirer !", ephemeral=True)
+        return
+    if uid in session["en_cours"]:
+        await interaction.response.send_message("⏳ Ton tir est encore en cours !", ephemeral=True)
+        return
 
-        if t["start"] and not t.get("tuto"):
-            etat = "est en train de jouer" if not boite_temps_ecoule(t) and not t.get("fiche") else "a déjà joué"
-            await inter.response.send_message(
-                f"L'équipe {n} {etat} la vraie partie : le tutoriel effacerait ses résultats. "
-                f"Si tu veux vraiment, fais d'abord `/boite_reset equipe:{n}`.", ephemeral=True)
-            return
+    sc = session["scores"].setdefault(uid, {"buts": 0, "tirs": 0})
+    if session["tirs_max"] and sc["tirs"] >= session["tirs_max"]:
+        await interaction.response.send_message(f"🛑 Tu as utilisé tes **{session['tirs_max']} tirs**.", ephemeral=True)
+        return
 
-        await boite_demarrer(inter.channel, t, tuto=True)
-        await inter.response.send_message(
-            f"🎓 Tutoriel lancé pour l'équipe {n} ({BOITE_DEMO_DUREE // 60} min). Il ne compte pas. "
-            "Quand ils sont prêts, `/lancer_epreuve` ici lance la vraie partie (le tutoriel s'arrête tout seul).",
-            ephemeral=True)
+    dir_tir = direction.value if isinstance(direction, app_commands.Choice) else direction
 
-    @app_commands.command(name="boite_recap", description="(Orga) Boîte à chaussures : poste ici le récap (énigmes, réponses en spoiler, objets, solution)")
-    @app_commands.describe(
-        tutoriel="Faire le récap du tutoriel au lieu de la vraie partie",
-        confirmer="Obligatoire si des équipes n'ont pas encore fini la vraie partie"
-    )
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_recap(self, inter: discord.Interaction, tutoriel: bool = False, confirmer: bool = False):
-        if not tutoriel and not confirmer:
-            pas_fini = [n for n, t in boite_vraies_equipes().items()
-                        if t.get("tuto") or not t["start"] or (not t.get("fiche") and not boite_temps_ecoule(t))]
-            if pas_fini:
-                await inter.response.send_message(
-                    f"⚠️ L'équipe/les équipes {', '.join(pas_fini)} n'ont pas encore fini la vraie partie. "
-                    "Si elles voient ce salon, le récap leur donne toutes les réponses. "
-                    "Pour poster quand même : `/boite_recap confirmer: True`.", ephemeral=True)
-                return
+    # Plongeon suivant de la liste (on en retire une nouvelle fournée si les 100 sont épuisés)
+    if session["index"] >= len(session["tirages"]):
+        session["tirages"] += _peno_tirer_sequence()
+    dir_gardien = session["tirages"][session["index"]]
+    session["index"] += 1
 
-        await inter.response.send_message("📜 Récap en cours d'envoi...", ephemeral=True)
-        ch = inter.channel
-        enigmes = BOITE_DEMO_ENIGMES if tutoriel else BOITE_ENIGMES
-        reponses = BOITE_DEMO_REPONSES_AFFICHAGE if tutoriel else BOITE_REPONSES_AFFICHAGE
-        objets = BOITE_DEMO_OBJETS if tutoriel else BOITE_OBJETS
+    but = (dir_gardien != dir_tir)
+    sc["tirs"] += 1
+    qualifie_maintenant = False
+    if but:
+        sc["buts"] += 1
+        if sc["buts"] >= session["buts_qualif"]:
+            session["qualifies"].append(uid)     # le rang de qualification est fixé ici, dans l'ordre des tirs
+            qualifie_maintenant = True
+    session["en_cours"].add(uid)
+    nom = interaction.user.display_name
+    objectif = session["buts_qualif"]
 
-        titre = "🎓 RÉCAP DU TUTORIEL" if tutoriel else "📦 RÉCAP : LA BOÎTE À CHAUSSURES"
-        await ch.send(f"# {titre}\nToutes les énigmes, leurs réponses et les objets. "
-                      "Les réponses sont cachées : cliquez dessus pour les voir.")
-        await asyncio.sleep(1)
+    try:
+        # Image 1 : le tireur s'élance, le gardien attend au centre
+        await interaction.response.send_message(embed=discord.Embed(
+            description=f"⚽ **{nom}** pose le ballon et tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]} ...\n\n{_peno_but()}",
+            color=discord.Color.blue()
+        ))
+        await asyncio.sleep(PENO_DELAI_ANIM)
 
-        async def poster_objet(n, entete):
-            nom, texte = objets[n]
-            img = BOITE_OBJETS_DIR / f"objet_{n}.png"
-            if not tutoriel and img.exists():
-                await ch.send(f"{entete}\n🧩 **Objet {n} : {nom}**",
-                              file=discord.File(img, filename=f"objet_{n}.png", spoiler=True))
-            else:
-                await ch.send(f"{entete}\n🧩 **Objet {n} : {nom}**\n||{texte}||"[:2000])
+        # Image 2 : plongeon du gardien
+        try:
+            await interaction.edit_original_response(embed=discord.Embed(
+                description=f"⚽ **{nom}** tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n🧤 **Le gardien plonge à {dir_gardien}** {PENO_EMOJI_DIR[dir_gardien]} !\n\n{_peno_but(dir_gardien)}",
+                color=discord.Color.blue()
+            ))
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(PENO_DELAI_ANIM)
 
-        for n, question in enigmes.items():
-            entete = f"## Énigme {n}\n> {question}\n✅ Réponse : ||{reponses.get(n, '?')}||"
-            await poster_objet(n, entete)
-            await asyncio.sleep(0.8)
-
-        if not tutoriel:
-            await poster_objet(9, "## Objet bonus\n📬 Envoyé aux équipes sans dépôt après 40 minutes.")
-            await asyncio.sleep(0.8)
-
-        solution = BOITE_DEMO_SOLUTION if tutoriel else BOITE_SOLUTION
-        await ch.send(
-            "## 🔓 La solution\n||" + solution + "||\n\n"
-            "**Barème de la fiche (7 points) :** date 2, stade 1, les deux équipes 2, score 1, "
-            "équipe du supporter 1 (bonus). En cas d'égalité, la fiche la plus rapide gagne."
-        )
-        if not tutoriel and boite_vraies_equipes():
-            await ch.send(boite_texte_classement()[:2000])
-
-    @app_commands.command(name="boite_classement", description="(Orga) Boîte à chaussures : classement et avancement de toutes les équipes")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_classement(self, inter: discord.Interaction):
-        if not boite_vraies_equipes():
-            await inter.response.send_message("Aucune équipe configurée.", ephemeral=True)
-            return
-        await inter.response.send_message(boite_texte_classement()[:2000], ephemeral=True)
-
-    @app_commands.command(name="boite_forcer", description="(Orga) Boîte à chaussures : débloque un objet pour une équipe")
-    @app_commands.describe(numero="Numéro de l'objet (1 à 9)", equipe="Numéro d'équipe (par défaut : celle du salon)")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_forcer(self, inter: discord.Interaction, numero: app_commands.Range[int, 1, 9], equipe: int = None):
-        n, t = boite_equipe_depuis(inter, equipe)
-        if not t:
-            await inter.response.send_message("Équipe inconnue : précise `equipe` ou tape la commande dans son salon.", ephemeral=True)
-            return
-        t["solved"][str(numero)] = time.time()
-        boite_save_state()
-        await inter.response.send_message(f"Objet {numero} envoyé à l'équipe {n}.", ephemeral=True)
-        await boite_envoyer_objet(await boite_get_channel(t["channel"]), t, numero)
-
-    @app_commands.command(name="boite_reset", description="(Orga) Boîte à chaussures : remet une équipe (ou toutes) à zéro")
-    @app_commands.describe(equipe="Numéro d'équipe (par défaut : celle du salon)", toutes="Remettre TOUTES les équipes à zéro")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_reset(self, inter: discord.Interaction, equipe: int = None, toutes: bool = False):
-        if toutes:
-            cibles = boite_vraies_equipes()
+        # Image 3 : résultat
+        if but:
+            titre, couleur = "⚽ **BUT !** Penalty réussi 🎉", discord.Color.green()
         else:
-            n, t = boite_equipe_depuis(inter, equipe)
-            cibles = {n: t} if t else {}
-        if not cibles:
-            await inter.response.send_message(
-                "Précise `equipe`, tape la commande dans le salon de l'équipe, ou coche `toutes`.", ephemeral=True)
-            return
-        for t in cibles.values():
-            t.update({"start": None, "ended": False, "carte_sent": False,
-                      "solved": {}, "locked_until": 0, "fiche": None})
-        boite_save_state()
-        await inter.response.send_message(
-            f"Remis à zéro : équipe(s) {', '.join(cibles)}. Relance avec `/lancer_epreuve` dans leur salon.", ephemeral=True)
+            titre, couleur = "🧤 **ARRÊTÉ !** Penalty raté ❌", discord.Color.red()
+        try:
+            await interaction.edit_original_response(embed=discord.Embed(
+                description=(
+                    f"⚽ **{nom}** tire à **{dir_tir}** {PENO_EMOJI_DIR[dir_tir]}\n"
+                    f"🧤 Le gardien a plongé à **{dir_gardien}** {PENO_EMOJI_DIR[dir_gardien]}\n\n"
+                    f"{_peno_but(dir_gardien, dir_tir)}\n\n{titre}\n"
+                    f"📊 {nom} : **{sc['buts']}/{objectif}** but{_peno_s(sc['buts'])} pour se qualifier ({sc['tirs']} tir{_peno_s(sc['tirs'])})"
+                ),
+                color=couleur
+            ))
+        except discord.HTTPException:
+            pass
+    finally:
+        session["en_cours"].discard(uid)
 
-    @app_commands.command(name="boite_supprimer", description="(Orga) Boîte à chaussures : supprime catégorie, salons et rôles")
-    @app_commands.check(est_orga_ou_admin)
-    async def boite_supprimer(self, inter: discord.Interaction):
-        await inter.response.defer(ephemeral=True)
-        g = inter.guild
-        erreurs = 0
-        objets = []
-        for t in boite_state["teams"].values():
-            if not t.get("salon_existant"):   # un salon qui existait avant le jeu n'est jamais supprimé
-                objets.append(g.get_channel(t["channel"]))
-            if t.get("role"):
-                objets.append(g.get_role(t["role"]))
-        for cid in (boite_state["demo_channel"], boite_state["orga_channel"], boite_state["category"]):
-            objets.append(g.get_channel(cid) if cid else None)
-        vus = set()
-        for obj in objets:
-            if obj and obj.id not in vus:
-                vus.add(obj.id)
-                try:
-                    await obj.delete(reason="Fin escape game boîte")
-                except discord.HTTPException:
-                    erreurs += 1
-        boite_state.clear()
-        boite_state.update(boite_new_state())
-        boite_save_state()
-        await inter.followup.send(
-            "🗑️ Tout est supprimé." + (f" ({erreurs} élément(s) n'ont pas pu être supprimés)" if erreurs else ""),
-            ephemeral=True,
-        )
-
-    # ---------------------------------------------------------- JOUEURS
-    @app_commands.command(name="boite_temps", description="Boîte à chaussures : temps restant")
-    async def boite_temps(self, inter: discord.Interaction):
-        n, t = boite_team_of_channel(inter.channel_id)
-        if not t:
-            await inter.response.send_message("Utilise cette commande dans le salon de ton équipe.", ephemeral=True)
-            return
-        r = boite_restant(t)
-        if r is None:
-            await inter.response.send_message("Votre partie n'a pas commencé.", ephemeral=True)
-        elif r <= 0 or t["ended"]:
-            await inter.response.send_message("⏱️ Le temps est écoulé.", ephemeral=True)
-        else:
-            await inter.response.send_message(f"⏱️ Il reste **{boite_fmt_duree(r)}**.")
-
-    @app_commands.command(name="boite_enigmes", description="Boîte à chaussures : liste des énigmes et leur état")
-    async def boite_enigmes(self, inter: discord.Interaction):
-        n, t = boite_team_of_channel(inter.channel_id)
-        if not t:
-            await inter.response.send_message("Utilise cette commande dans le salon de ton équipe.", ephemeral=True)
-            return
-        if not t["start"]:
-            await inter.response.send_message("Votre partie n'a pas encore commencé.", ephemeral=True)
-            return
-        lignes = [f"{'✅' if str(i) in t['solved'] else '🔒'} **{i}.** {txt}" for i, txt in boite_enigmes(t).items()]
-        await inter.response.send_message("\n\n".join(lignes)[:2000])
-
-    @app_commands.command(name="boite_repondre", description="Boîte à chaussures : répondre à une énigme")
-    @app_commands.describe(numero="Numéro de l'énigme (1 à 8)", reponse="Votre réponse")
-    async def boite_repondre(self, inter: discord.Interaction, numero: app_commands.Range[int, 1, 8], reponse: str):
-        n, t, erreur = boite_contexte(inter)
-        if erreur:
-            await inter.response.send_message(erreur, ephemeral=True)
-            return
-        if numero not in boite_enigmes(t):
-            await inter.response.send_message(f"Il n'y a pas d'énigme {numero} ici.", ephemeral=True)
-            return
-        if str(numero) in t["solved"]:
-            await inter.response.send_message("Cet objet est déjà ouvert.", ephemeral=True)
-            return
-        attente = t["locked_until"] - time.time()
-        if attente > 0:
-            await inter.response.send_message(f"⏳ Patientez encore **{boite_fmt_duree(attente)}** avant de retenter.", ephemeral=True)
-            return
-
-        nom = boite_nom_equipe(n, t)
-        if boite_reponse_ok(t, numero, reponse):
-            t["solved"][str(numero)] = time.time()
-            boite_save_state()
-            await inter.response.send_message(f"✅ Bonne réponse à l'énigme {numero} ! Voici l'objet.")
-            await boite_envoyer_objet(inter.channel, t, numero)
-            if not t.get("tuto"):
-                await boite_log_orga(f"🔓 {nom} ouvre l'objet {numero} ({inter.user.display_name} : « {reponse[:100]} »)")
-        else:
-            cd = boite_cooldown(t)
-            t["locked_until"] = time.time() + cd
-            boite_save_state()
-            attente_txt = f"{cd} secondes" if cd < 60 else f"{cd // 60} minutes"
-            await inter.response.send_message(
-                f"❌ « {reponse[:100]} » : ce n'est pas ça. Toute l'équipe pourra retenter dans {attente_txt}."
-            )
-            if not t.get("tuto"):
-                await boite_log_orga(f"❌ {nom}, énigme {numero} : « {reponse[:100]} » ({inter.user.display_name})")
-
-    @app_commands.command(name="boite_fiche", description="Boîte à chaussures : déposer votre fiche finale (un seul dépôt)")
-    async def boite_fiche(self, inter: discord.Interaction):
-        n, t, erreur = boite_contexte(inter)
-        if erreur:
-            await inter.response.send_message(erreur, ephemeral=True)
-            return
-        await inter.response.send_modal(BoiteFicheModal())
+    # Qualification : lecture seule dans ce salon + annonce (après l'animation, pour ne pas la gâcher)
+    if qualifie_maintenant:
+        rang = session["qualifies"].index(uid) + 1
+        alerte = ""
+        try:
+            alerte = await _peno_passer_en_lecture_seule(interaction.channel, interaction.user)
+        except Exception as e:
+            alerte = f"⚠️ Impossible de verrouiller le salon : {e}"
+        try:
+            await interaction.channel.send(embed=discord.Embed(
+                title=f"🏆 {nom} EST QUALIFIÉ !",
+                description=(
+                    f"{interaction.user.mention} a marqué **{objectif} penalty{'s' if objectif > 1 else ''}** "
+                    f"en {sc['tirs']} tir{_peno_s(sc['tirs'])} : **qualifié n°{rang}** !\n"
+                    "🔒 Son accès à ce salon passe en **lecture seule**."
+                    + (f"\n\n{alerte}" if alerte else "")
+                ),
+                color=discord.Color.gold()
+            ))
+        except discord.HTTPException:
+            pass
 
 
 # ==========================================
 # DÉMARRAGE DU BOT
 # ==========================================
-async def _setup_hook():
-    await bot.add_cog(BoiteCog(bot))   # escape game « La boîte à chaussures »
-
-bot.setup_hook = _setup_hook
-
 bot.run(TOKEN)
