@@ -757,6 +757,7 @@ async def on_ready():
     print(f"🤖 Bot connecté en tant que : {bot.user}")
     print(f"⏰ Horloge active : Récapitulatif à 23h30 Paris | Questions à 09h00 Paris.")
     await relancer_boucles_indices_apres_crash(bot)
+    await connexion_reprendre(bot)   # relance les épreuves Connexion interrompues par un redémarrage
 
 
 @bot.event
@@ -10451,6 +10452,583 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
             ))
         except discord.HTTPException:
             pass
+
+
+# ========================================================
+# ÉPREUVE CONNEXION : trouver le lien entre des images (10 énigmes de 5 images)
+#
+# Images : C<énigme>-<numéro>.<extension>   ex : C1-1.webp, C1-2.png, ... C10-5.jpg
+# (n'importe quel format courant ; placées à côté de bot.py ou dans un sous-dossier du projet)
+#
+# /connexion action:Démarrer candidat:@X (orga, dans le salon du candidat) : poste les règles avec un bouton
+# "Lancer l'épreuve" (seul le candidat peut le presser, c'est là que le chrono démarre).
+# Sous chaque image : « Next » et « Donner ma réponse ».
+#  - 30 s par image ; sans action, l'image suivante arrive toute seule.
+#  - Le temps non utilisé s'ajoute à l'image suivante (Next à 10 s = 20 s gagnées -> 30 + 20 = 50 s),
+#    cumulé image après image mais remis à zéro à chaque nouvelle énigme.
+#  - « Donner ma réponse » : 10 s pour écrire (le chrono de l'image est en pause). Rien d'écrit = image
+#    suivante directement (comme un Next). UNE SEULE réponse par énigme : elle est définitive.
+# L'état est sauvegardé dans connexion_sessions.json : si le bot redémarre, l'épreuve reprend où elle en était.
+# À la fin : récapitulatif des réponses (salon + logs orgas).
+# ========================================================
+CONNEXION_NB_ENIGMES = 10
+CONNEXION_NB_IMAGES = 5
+CONNEXION_SEC_PAR_IMAGE = 30
+CONNEXION_SEC_SAISIE = 10       # temps pour écrire la réponse après avoir cliqué sur « Donner ma réponse »
+CONNEXION_GRACE_SAISIE = 1.5    # tolérance (latence Discord) sur l'envoi de la réponse, non affichée
+CONNEXION_MIN_REPRISE = 15      # après un redémarrage : temps minimum laissé sur l'image en cours
+CONNEXION_MARGE_ENVOI = 1.0     # secondes ajoutées au chrono pour laisser le temps à l'image de s'afficher
+CONNEXION_FICHIER = "connexion_sessions.json"
+CONNEXION_EXTENSIONS = (".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp", ".avif")
+CONNEXION_MOTIF = re.compile(r"^c(\d+)-(\d+)\.([a-z0-9]+)$", re.IGNORECASE)
+SESSIONS_CONNEXION = {}         # {salon_id: session}
+_CONNEXION_TACHES_FOND = set()  # garde une référence aux tâches lancées en arrière-plan
+_CONNEXION_REPRIS = False
+
+_CX_CHAMPS_SAUVEGARDE = (
+    "salon", "uid", "etat", "enigme", "image", "budget", "deadline_nominal", "gain", "acc",
+    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente",
+)
+
+
+def connexion_indexer_images() -> dict:
+    """Cherche les fichiers C<x>-<y>.<ext> dans le dossier du bot et ses sous-dossiers (3 niveaux max).
+    Renvoie {(x, y): chemin}."""
+    racines = []
+    for d in _destination_dossiers():
+        d = os.path.realpath(d)
+        if d not in racines:
+            racines.append(d)
+    index = {}
+    for racine in racines:
+        for dossier, sous_dossiers, fichiers in os.walk(racine):
+            sous_dossiers[:] = sorted(sd for sd in sous_dossiers
+                                      if not sd.startswith(".") and sd not in ("node_modules", "__pycache__", "fonts"))
+            if os.path.relpath(dossier, racine).count(os.sep) >= 2:
+                sous_dossiers[:] = []
+            for f in sorted(fichiers):
+                m = CONNEXION_MOTIF.match(f)
+                if not m or ("." + m.group(3).lower()) not in CONNEXION_EXTENSIONS:
+                    continue
+                cle = (int(m.group(1)), int(m.group(2)))
+                if 1 <= cle[0] <= CONNEXION_NB_ENIGMES and 1 <= cle[1] <= CONNEXION_NB_IMAGES:
+                    index.setdefault(cle, os.path.join(dossier, f))
+    return index
+
+
+def _cx_duree(sec: float) -> str:
+    sec = int(round(sec))
+    m, s = divmod(sec, 60)
+    return f"{m} min {s:02d} s" if m else f"{s} s"
+
+
+def _cx_arriere_plan(coro):
+    t = asyncio.create_task(coro)
+    _CONNEXION_TACHES_FOND.add(t)
+    t.add_done_callback(_CONNEXION_TACHES_FOND.discard)
+
+
+async def _cx_retirer_boutons(msg):
+    try:
+        await msg.edit(view=None)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- sauvegarde / reprise
+def connexion_sauvegarder():
+    """Écrit l'état de toutes les épreuves en cours dans connexion_sessions.json (écriture atomique)."""
+    try:
+        data = {str(cid): {k: s.get(k) for k in _CX_CHAMPS_SAUVEGARDE}
+                for cid, s in SESSIONS_CONNEXION.items() if s["etat"] in ("attente", "en_cours")}
+        tmp = CONNEXION_FICHIER + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONNEXION_FICHIER)
+    except Exception as e:
+        print(f"⚠️ Sauvegarde Connexion impossible : {e}")
+
+
+def _cx_nouvelle_session(cid, channel, uid, images) -> dict:
+    return {
+        "salon": cid, "channel": channel, "uid": uid, "images": images,
+        "etat": "attente", "cur": None, "task": None, "events": asyncio.Queue(), "resultats": [],
+        "enigme": 0, "image": None, "propose": False, "phase": "image",
+        "budget": 0.0, "deadline": 0.0, "deadline_nominal": 0.0, "gain": 0.0, "acc": 0.0,
+        "restant_au_clic": 0.0, "fenetre_fin": 0.0, "msg_id": None, "reponse_en_attente": None,
+        # point de départ du déroulement (modifié lors d'une reprise après redémarrage)
+        "x_depart": 1, "y_depart": 1, "gain_depart": 0.0, "budget_depart": None,
+    }
+
+
+async def connexion_reprendre(bot_):
+    """À appeler au démarrage du bot : relance les épreuves Connexion interrompues par un redémarrage."""
+    global _CONNEXION_REPRIS
+    if _CONNEXION_REPRIS:
+        return
+    _CONNEXION_REPRIS = True
+    if not os.path.exists(CONNEXION_FICHIER):
+        return
+    try:
+        with open(CONNEXION_FICHIER, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"⚠️ Lecture de la sauvegarde Connexion impossible : {e}")
+        return
+    if not data:
+        return
+    images = await asyncio.to_thread(connexion_indexer_images)
+    for cid_str, d in data.items():
+        cid = int(cid_str)
+        channel = bot_.get_channel(cid)
+        if cid in SESSIONS_CONNEXION or channel is None:
+            print(f"⚠️ Reprise Connexion ignorée pour le salon {cid} (salon introuvable ou épreuve déjà active).")
+            continue
+        s = _cx_nouvelle_session(cid, channel, d["uid"], images)
+        s.update({k: d[k] for k in _CX_CHAMPS_SAUVEGARDE if k in d and k not in ("salon", "uid")})
+        SESSIONS_CONNEXION[cid] = s
+        try:
+            await _cx_reprendre_session(s)
+        except Exception as e:
+            print(f"❌ Reprise Connexion impossible pour le salon {cid} : {e}")
+
+
+async def _cx_reprendre_session(s: dict):
+    channel = s["channel"]
+    # Les boutons de l'ancien message ne marchent plus : on les retire (au mieux)
+    if s.get("msg_id"):
+        try:
+            ancien = await channel.fetch_message(s["msg_id"])
+            await ancien.edit(view=None)
+        except Exception:
+            pass
+
+    if s["etat"] == "attente":
+        msg = await channel.send(
+            content=f"<@{s['uid']}>",
+            embed=discord.Embed(
+                title="🔄 LE BOT A REDÉMARRÉ",
+                description="Les règles sont juste au-dessus. Clique sur le bouton pour lancer l'épreuve.",
+                color=discord.Color.orange()),
+            view=ConnexionDemarrerVue(s))
+        s["msg_id"] = msg.id
+        connexion_sauvegarder()
+        return
+
+    # Épreuve en cours : on retrouve la position
+    if s.get("reponse_en_attente") and len(s["resultats"]) < s["enigme"]:
+        s["resultats"].append({"enigme": s["enigme"], "statut": "propose", "proposition": s["reponse_en_attente"],
+                               "image": s["image"] or 1, "temps": s["acc"]})
+    s["reponse_en_attente"] = None
+    if len(s["resultats"]) >= s["enigme"]:
+        # l'énigme sauvegardée était déjà terminée : on repart sur la suivante
+        x = len(s["resultats"]) + 1
+        s.update(x_depart=x, y_depart=1, gain_depart=0.0, budget_depart=None, acc=0.0)
+        infos = f"énigme **{x}/{CONNEXION_NB_ENIGMES}**" if x <= CONNEXION_NB_ENIGMES else "fin de l'épreuve"
+    else:
+        y = s["image"] or 1
+        if s["phase"] == "saisie":
+            restant = s["restant_au_clic"]                  # la fenêtre de saisie est perdue : on rend le temps de l'image
+        else:
+            restant = s["deadline_nominal"] - time.time()
+        restant = max(float(CONNEXION_MIN_REPRISE), restant)
+        s.update(x_depart=s["enigme"], y_depart=y, gain_depart=0.0, budget_depart=restant)
+        infos = f"énigme **{s['enigme']}/{CONNEXION_NB_ENIGMES}**, image **{y}/{CONNEXION_NB_IMAGES}** ({int(restant)} s)"
+    s.update(propose=False, phase="image", cur=None)
+    await channel.send(f"🔄 **Le bot a redémarré.** L'épreuve Connexion reprend : {infos}. "
+                       "Tes réponses déjà données sont conservées.")
+    s["task"] = asyncio.create_task(_cx_runner(s))
+
+
+# ---------------------------------------------------------------- règles
+def connexion_regles_embed(candidat) -> "discord.Embed":
+    sec = CONNEXION_SEC_PAR_IMAGE
+    ex_next = 10
+    ex_total = sec + (sec - ex_next)
+    return discord.Embed(
+        title="🧩 ÉPREUVE CONNEXION — LES RÈGLES",
+        description=(
+            f"{candidat.mention}, lis bien les règles avant de te lancer.\n\n"
+            f"**🎯 But :** pour chaque énigme, **{CONNEXION_NB_IMAGES} images** ont un point commun. "
+            "Trouve le **lien** entre elles !\n\n"
+            "**📋 Déroulement**\n"
+            f"1️⃣ Il y a **{CONNEXION_NB_ENIGMES} énigmes**. Pour chacune, les images arrivent **une par une** "
+            f"(jusqu'à {CONNEXION_NB_IMAGES}).\n"
+            "2️⃣ Sous chaque image, deux boutons :\n"
+            "　⏭️ **Next** : passer à l'image suivante\n"
+            "　💡 **Donner ma réponse** : proposer le lien que tu as trouvé\n"
+            f"3️⃣ Après **Donner ma réponse**, une fenêtre s'ouvre : tu as **{CONNEXION_SEC_SAISIE} secondes** pour écrire ta réponse. "
+            "Le chrono de l'image est mis en pause pendant ce temps. "
+            "**Si tu n'écris rien dans les temps, tu passes directement à l'image suivante** (comme un Next : "
+            "le temps qui te restait est conservé).\n"
+            "4️⃣ **Une seule réponse possible par énigme.** Dès qu'elle est envoyée, elle est **définitive** et l'énigme suivante démarre aussitôt. "
+            "(Une fenêtre laissée vide ne compte pas comme réponse.)\n"
+            f"5️⃣ Sans réponse, l'énigme se termine après la {CONNEXION_NB_IMAGES}e image.\n\n"
+            "**⏱️ Chrono**\n"
+            f"• Tu as **{sec} secondes par image**. Au bout de {sec} s, l'image suivante arrive **automatiquement**.\n"
+            f"• **Next = temps gagné** : le temps non utilisé s'ajoute à l'image suivante. "
+            f"Exemple : Next après {ex_next} s → {sec - ex_next} s gagnées → **{sec} + {sec - ex_next} = {ex_total} s** pour l'image suivante.\n"
+            "• Ce temps gagné **se cumule** d'image en image, mais repart à **zéro à chaque nouvelle énigme**.\n"
+            f"• Après la {CONNEXION_NB_IMAGES}e image (Next ou fin du chrono), l'énigme est terminée.\n\n"
+            "**⚠️ À savoir**\n"
+            "• Seul le candidat peut utiliser les boutons.\n"
+            "• Le chrono de la 1re image démarre dès que tu cliques sur **Lancer l'épreuve**.\n"
+            f"• Si le bot redémarre, l'épreuve **reprend où tu en étais** (au moins {CONNEXION_MIN_REPRISE} s sur l'image en cours)."
+        ),
+        color=discord.Color.gold()
+    )
+
+
+# ---------------------------------------------------------------- boutons et fenêtre de réponse
+class ConnexionDemarrerVue(discord.ui.View):
+    def __init__(self, session: dict):
+        super().__init__(timeout=None)
+        self.session = session
+
+    @discord.ui.button(label="Lancer l'épreuve", style=discord.ButtonStyle.success, emoji="▶️")
+    async def lancer(self, interaction: discord.Interaction, button):
+        s = self.session
+        if SESSIONS_CONNEXION.get(s["salon"]) is not s or s["etat"] == "arrete":
+            await interaction.response.send_message("🛑 Cette épreuve a été annulée.", ephemeral=True)
+            return
+        if interaction.user.id != s["uid"]:
+            await interaction.response.send_message("⛔ Ce bouton est réservé au candidat.", ephemeral=True)
+            return
+        if s["etat"] != "attente":
+            await interaction.response.send_message("⚠️ L'épreuve est déjà lancée.", ephemeral=True)
+            return
+        s["etat"] = "en_cours"
+        connexion_sauvegarder()
+        await interaction.response.edit_message(view=None)
+        s["task"] = asyncio.create_task(_cx_runner(s))
+
+
+class ConnexionModal(discord.ui.Modal):
+    def __init__(self, session: dict, tag: tuple):
+        super().__init__(title=f"Énigme {tag[0]} — {CONNEXION_SEC_SAISIE} s pour écrire !")
+        self.session = session
+        self.tag = tag
+        self.solution = discord.ui.TextInput(
+            label=f"Ta réponse ({CONNEXION_SEC_SAISIE} secondes !)",
+            style=discord.TextStyle.short,
+            max_length=200,
+            required=True
+        )
+        self.add_item(self.solution)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        s = self.session
+        texte = str(self.solution.value).strip()
+        if (interaction.user.id != s["uid"] or s["etat"] != "en_cours" or s["propose"]
+                or s["phase"] != "saisie" or s["cur"] != self.tag or time.time() > s["fenetre_fin"]):
+            await interaction.response.send_message(
+                f"⌛ Trop tard : tes {CONNEXION_SEC_SAISIE} secondes sont écoulées (ou l'énigme est terminée). "
+                "Ta réponse n'est pas prise en compte.", ephemeral=True)
+            return
+        if not texte:
+            await interaction.response.send_message("❌ Ta réponse est vide. Tu peux encore écrire, si tu es dans les temps.", ephemeral=True)
+            return
+        s["propose"] = True   # une seule réponse par énigme
+        s["reponse_en_attente"] = texte
+        connexion_sauvegarder()
+        s["events"].put_nowait(("soumis", self.tag, time.time(), texte))
+        await interaction.response.send_message("✅ Réponse enregistrée !", ephemeral=True)
+
+
+class ConnexionImageVue(discord.ui.View):
+    def __init__(self, session: dict, tag: tuple, derniere: bool):
+        super().__init__(timeout=None)
+        self.session = session
+        self.tag = tag
+        if derniere:
+            self.next_btn.label = "Passer l'énigme"
+
+    async def _verifier(self, interaction: discord.Interaction) -> bool:
+        s = self.session
+        if interaction.user.id != s["uid"]:
+            await interaction.response.send_message("⛔ Ces boutons sont réservés au candidat.", ephemeral=True)
+            return False
+        if s["etat"] != "en_cours" or s["cur"] != self.tag:
+            await interaction.response.send_message("⌛ Cette image n'est plus active.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.primary, emoji="⏭️")
+    async def next_btn(self, interaction: discord.Interaction, button):
+        if not await self._verifier(interaction):
+            return
+        if self.session["phase"] != "image":
+            await interaction.response.send_message("✍️ Tu es en train de répondre : écris ta réponse dans la fenêtre.", ephemeral=True)
+            return
+        self.session["events"].put_nowait(("next", self.tag, time.time()))
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Donner ma réponse", style=discord.ButtonStyle.success, emoji="💡")
+    async def repondre_btn(self, interaction: discord.Interaction, button):
+        s = self.session
+        if not await self._verifier(interaction):
+            return
+        if s["propose"]:
+            await interaction.response.send_message("⚠️ Tu as déjà répondu à cette énigme (une seule réponse possible).", ephemeral=True)
+            return
+        if s["phase"] == "saisie":                  # fenêtre déjà ouverte : on rouvre simplement la fenêtre d'écriture
+            if time.time() <= s["fenetre_fin"]:
+                await interaction.response.send_modal(ConnexionModal(s, self.tag))
+            else:
+                await interaction.response.send_message("⌛ Trop tard, les secondes sont écoulées.", ephemeral=True)
+            return
+        t = time.time()
+        s["phase"] = "saisie"
+        s["fenetre_fin"] = t + CONNEXION_SEC_SAISIE + CONNEXION_GRACE_SAISIE
+        s["restant_au_clic"] = max(0.0, s["deadline_nominal"] - t)
+        s["events"].put_nowait(("repondre", self.tag, t))
+        connexion_sauvegarder()
+        await interaction.response.send_modal(ConnexionModal(s, self.tag))
+
+
+# ---------------------------------------------------------------- déroulement
+async def _cx_envoyer_image(s: dict, x: int, y: int, budget: float, gain: float, note: str = None):
+    channel = s["channel"]
+    s["deadline_nominal"] = time.time() + budget
+    s["deadline"] = s["deadline_nominal"] + CONNEXION_MARGE_ENVOI
+    s["budget"], s["gain"], s["image"], s["phase"], s["cur"] = budget, gain, y, "image", (x, y)
+
+    desc = f"⏱️ Fin du chrono <t:{int(s['deadline'])}:R>\n*({int(round(budget))} s pour cette image"
+    if gain >= 1:
+        desc += f", dont **{int(round(gain))} s gagnées**"
+    desc += ")*"
+    if note:
+        desc = f"{note}\n{desc}"
+    embed = discord.Embed(title=f"🧩 ÉNIGME {x}/{CONNEXION_NB_ENIGMES} — IMAGE {y}/{CONNEXION_NB_IMAGES}",
+                          description=desc, color=discord.Color.blue())
+    embed.set_footer(text=f"Next = image suivante • Donner ma réponse = {CONNEXION_SEC_SAISIE} s pour écrire (une seule réponse par énigme)")
+    vue = ConnexionImageVue(s, (x, y), derniere=(y == CONNEXION_NB_IMAGES))
+
+    chemin = s["images"].get((x, y))
+    if chemin and os.path.exists(chemin):
+        nom = os.path.basename(chemin)
+        embed.set_image(url=f"attachment://{nom}")
+        msg = await channel.send(embed=embed, file=discord.File(chemin, filename=nom), view=vue)
+    else:
+        embed.description += f"\n⚠️ *Image C{x}-{y} introuvable.*"
+        msg = await channel.send(embed=embed, view=vue)
+    s["msg_id"] = getattr(msg, "id", None)
+    connexion_sauvegarder()
+    return msg
+
+
+async def _cx_attendre(s: dict, accepte, deadline: float):
+    """Attend un évènement accepté par `accepte`, jusqu'à `deadline`. Renvoie None si le temps est écoulé.
+    Les évènements périmés sont ignorés ; un évènement arrivé juste avant l'échéance est toujours traité."""
+    while True:
+        restant = deadline - time.time()
+        try:
+            if restant <= 0:
+                evt = s["events"].get_nowait()
+            else:
+                evt = await asyncio.wait_for(s["events"].get(), timeout=restant)
+        except asyncio.TimeoutError:
+            continue                      # on revérifie la file une dernière fois
+        except asyncio.QueueEmpty:
+            return None
+        if accepte(evt):
+            return evt
+
+
+def connexion_recap_embed(s: dict, interrompue: bool) -> "discord.Embed":
+    lignes = []
+    total = 0.0
+    for r in s["resultats"]:
+        total += r["temps"]
+        if r["statut"] == "propose":
+            rep = discord.utils.escape_markdown(str(r["proposition"]))[:150]
+            txt = f"💡 « {rep} » *(image {r['image']}/{CONNEXION_NB_IMAGES})*"
+        elif r["statut"] == "passee":
+            txt = "⏭️ Passée, sans réponse"
+        else:
+            txt = "⌛ Temps écoulé, sans réponse"
+        lignes.append(f"**{r['enigme']}.** {txt} · ⏱️ {_cx_duree(r['temps'])}")
+    for n in range(len(s["resultats"]) + 1, CONNEXION_NB_ENIGMES + 1):
+        lignes.append(f"**{n}.** ⏸️ *Non jouée*")
+    titre = "🧩 RÉCAPITULATIF — ÉPREUVE CONNEXION" + (" (INTERROMPUE)" if interrompue else "")
+    return discord.Embed(
+        title=titre,
+        description=(f"👤 Candidat : <@{s['uid']}>\n\n" + "\n".join(lignes)
+                     + f"\n\n⏱️ **Temps total de jeu : {_cx_duree(total)}**")[:4000],
+        color=discord.Color.red() if interrompue else discord.Color.gold()
+    )
+
+
+async def _cx_envoyer_recap(s: dict, interrompue: bool):
+    embed = connexion_recap_embed(s, interrompue)
+    try:
+        await s["channel"].send(embed=embed)
+    except Exception as e:
+        print(f"❌ Récap Connexion non envoyé dans le salon : {e}")
+    try:
+        salon_logs = bot.get_channel(CHAN_LOGS_ORGA_ID)
+        if salon_logs:
+            copie = connexion_recap_embed(s, interrompue)
+            copie.set_footer(text=f"Salon : #{getattr(s['channel'], 'name', s['salon'])}")
+            await salon_logs.send(embed=copie)
+    except Exception as e:
+        print(f"❌ Récap Connexion non envoyé aux logs orgas : {e}")
+
+
+async def _cx_runner(s: dict):
+    channel = s["channel"]
+    interrompue = False
+    x0, y0, gain0, budget0 = s["x_depart"], s["y_depart"], s["gain_depart"], s["budget_depart"]
+    try:
+        for x in range(x0, CONNEXION_NB_ENIGMES + 1):
+            s["enigme"], s["propose"], s["phase"], s["reponse_en_attente"] = x, False, "image", None
+            if x != x0:
+                s["acc"] = 0.0             # temps de jeu de l'énigme (en reprise, on garde ce qui était déjà joué)
+            bonus = gain0 if x == x0 else 0.0
+            note = None
+            res = {"enigme": x, "statut": "temps_ecoule", "proposition": None, "image": None, "temps": 0.0}
+
+            for y in range(y0 if x == x0 else 1, CONNEXION_NB_IMAGES + 1):
+                reprise = (x == x0 and y == y0 and budget0 is not None)
+                budget = budget0 if reprise else CONNEXION_SEC_PAR_IMAGE + bonus
+                msg = await _cx_envoyer_image(s, x, y, budget, 0.0 if reprise else bonus,
+                                              note="🔄 *Reprise après redémarrage.*" if reprise else note)
+                note = None
+                t_img = s["deadline_nominal"] - budget
+                tag = (x, y)
+                evt = await _cx_attendre(
+                    s, lambda e: e[0] in ("next", "repondre") and e[1] == tag, s["deadline"])
+
+                if evt is not None and evt[0] == "repondre":
+                    # Fenêtre d'écriture : le chrono de l'image est en pause
+                    restant = s["restant_au_clic"]
+                    soumis = await _cx_attendre(
+                        s, lambda e: e[0] == "soumis" and e[1] == tag, s["fenetre_fin"])
+                    # Tout ce qui suit est synchrone (aucun await) : plus aucune réponse ne peut s'intercaler
+                    s["cur"], s["phase"] = None, "image"
+                    s["acc"] += time.time() - t_img
+                    _cx_arriere_plan(_cx_retirer_boutons(msg))
+                    if soumis is not None:
+                        res.update(statut="propose", proposition=soumis[3], image=y)
+                        break
+                    bonus = restant                      # rien écrit : image suivante directement, comme un Next
+                    res["statut"] = "passee"
+                    note = f"⏭️ *Aucune réponse écrite en {CONNEXION_SEC_SAISIE} s : image suivante.*"
+                else:
+                    s["cur"] = None
+                    s["acc"] += time.time() - t_img
+                    _cx_arriere_plan(_cx_retirer_boutons(msg))
+                    if evt is None:                      # chrono écoulé : image suivante, sans temps gagné
+                        bonus = 0.0
+                        res["statut"] = "temps_ecoule"
+                    else:                                # Next : temps non utilisé -> image suivante
+                        bonus = max(0.0, s["deadline_nominal"] - evt[2])
+                        res["statut"] = "passee"
+
+            res["temps"] = s["acc"]
+            s["resultats"].append(res)
+            connexion_sauvegarder()
+            if res["statut"] == "propose":
+                await channel.send(f"💡 Réponse enregistrée pour l'énigme **{x}/{CONNEXION_NB_ENIGMES}**.")
+            elif res["statut"] == "passee":
+                await channel.send(f"⏭️ Énigme **{x}/{CONNEXION_NB_ENIGMES}** passée, sans réponse.")
+            else:
+                await channel.send(f"⌛ Temps écoulé pour l'énigme **{x}/{CONNEXION_NB_ENIGMES}**, sans réponse.")
+
+        s["etat"] = "fini"
+    except asyncio.CancelledError:
+        # Arrêt du bot (ou /connexion arrêter, qui a déjà retiré la session) : on ne touche PAS à la sauvegarde,
+        # pour que l'épreuve reprenne au prochain démarrage.
+        raise
+    except Exception as e:
+        interrompue = True
+        s["etat"] = "arrete"
+        print(f"❌ Erreur dans l'épreuve Connexion : {e}")
+        try:
+            await channel.send(f"❌ Erreur interne pendant l'épreuve : `{e}`")
+        except Exception:
+            pass
+    # Fin normale (ou erreur) : l'épreuve n'a plus à être reprise
+    if SESSIONS_CONNEXION.get(s["salon"]) is s:
+        del SESSIONS_CONNEXION[s["salon"]]
+        connexion_sauvegarder()
+    await _cx_envoyer_recap(s, interrompue)
+
+
+@bot.tree.command(
+    name="connexion",
+    description="(Orga) Épreuve Connexion : démarrer pour un candidat (règles + bouton), ou arrêter."
+)
+@app_commands.describe(
+    action="Que faire dans ce salon ?",
+    candidat="Le candidat qui joue (obligatoire pour démarrer)",
+    forcer="Démarrer même si des images CX-Y sont introuvables"
+)
+@app_commands.choices(action=[
+    app_commands.Choice(name="▶️ Démarrer (poste les règles)", value="demarrer"),
+    app_commands.Choice(name="🛑 Arrêter (récap partiel)", value="arreter"),
+])
+@app_commands.check(est_orga_ou_admin)
+async def connexion(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+    candidat: discord.Member = None,
+    forcer: bool = False
+):
+    cid = interaction.channel_id
+    act = action.value if isinstance(action, app_commands.Choice) else action
+
+    if act == "arreter":
+        s = SESSIONS_CONNEXION.pop(cid, None)
+        if not s:
+            await interaction.response.send_message("❌ Aucune épreuve Connexion en cours ici.", ephemeral=True)
+            return
+        s["etat"] = "arrete"
+        s["cur"] = None
+        if s["task"] and not s["task"].done():
+            s["task"].cancel()
+        connexion_sauvegarder()
+        await interaction.response.send_message("🛑 Épreuve Connexion arrêtée par un orga.")
+        await _cx_envoyer_recap(s, interrompue=True)
+        return
+
+    # démarrer
+    if candidat is None:
+        await interaction.response.send_message("❌ Précise le **candidat** qui joue.", ephemeral=True)
+        return
+    if candidat.bot:
+        await interaction.response.send_message("❌ Le candidat ne peut pas être un bot.", ephemeral=True)
+        return
+    if cid in SESSIONS_CONNEXION:
+        await interaction.response.send_message(
+            "⚠️ Une épreuve Connexion est déjà en cours ici. Arrête-la avec `/connexion action:Arrêter`.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    images = await asyncio.to_thread(connexion_indexer_images)
+    manquantes = [f"C{x}-{y}" for x in range(1, CONNEXION_NB_ENIGMES + 1)
+                  for y in range(1, CONNEXION_NB_IMAGES + 1) if (x, y) not in images]
+    if manquantes and not forcer:
+        liste = ", ".join(manquantes[:30]) + (" …" if len(manquantes) > 30 else "")
+        await interaction.followup.send(
+            f"❌ **{len(manquantes)} image(s) introuvable(s)** : {liste}\n"
+            "Mets-les à côté de `bot.py` (ou dans un sous-dossier), nommées `C1-1.png`, `C1-2.webp`... "
+            "Ou relance avec `forcer: True` pour démarrer quand même.", ephemeral=True)
+        return
+    if cid in SESSIONS_CONNEXION:   # une autre commande a pu démarrer pendant l'indexation
+        await interaction.followup.send("⚠️ Une épreuve Connexion est déjà en cours ici.", ephemeral=True)
+        return
+
+    s = _cx_nouvelle_session(cid, interaction.channel, candidat.id, images)
+    SESSIONS_CONNEXION[cid] = s
+    msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat),
+                                                view=ConnexionDemarrerVue(s))
+    s["msg_id"] = getattr(msg_regles, "id", None)
+    connexion_sauvegarder()
+    msg = f"✅ Règles envoyées à {candidat.mention} : l'épreuve démarre quand il clique sur **Lancer l'épreuve**."
+    if manquantes:
+        msg += f"\n⚠️ {len(manquantes)} image(s) manquante(s) : {', '.join(manquantes[:30])}"
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 # ==========================================
