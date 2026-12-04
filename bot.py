@@ -10491,7 +10491,7 @@ _CONNEXION_REPRIS = False
 
 _CX_CHAMPS_SAUVEGARDE = (
     "salon", "uid", "etat", "enigme", "image", "budget", "deadline_nominal", "gain", "acc",
-    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente",
+    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente", "malus",
 )
 
 
@@ -10605,6 +10605,29 @@ def connexion_sauvegarder():
         print(f"⚠️ Sauvegarde Connexion impossible : {e}")
 
 
+def _cx_appliquer_malus(chemin: str, malus: str):
+    """Renvoie (octets, nom_de_fichier) de l'image avec le malus (noir et blanc / flou). None si impossible."""
+    try:
+        with Image.open(chemin) as im:
+            im.load()
+            if getattr(im, "is_animated", False):
+                im.seek(0)
+            img = im.convert("RGBA")
+        fond = Image.new("RGB", img.size, (255, 255, 255))
+        fond.paste(img, mask=img.split()[3])
+        img = fond
+        if malus in ("nb", "nb_flou"):
+            img = img.convert("L").convert("RGB")
+        if malus in ("flou", "nb_flou"):
+            img = img.filter(ImageFilter.GaussianBlur(radius=max(4, max(img.size) / 45)))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return buf.getvalue(), "image.jpg"
+    except Exception as e:
+        print(f"⚠️ Malus Connexion non appliqué ({chemin}) : {e}")
+        return None
+
+
 def _cx_nouvelle_session(cid, channel, uid, images) -> dict:
     return {
         "salon": cid, "channel": channel, "uid": uid, "images": images,
@@ -10614,6 +10637,7 @@ def _cx_nouvelle_session(cid, channel, uid, images) -> dict:
         "restant_au_clic": 0.0, "fenetre_fin": 0.0, "msg_id": None, "reponse_en_attente": None,
         # point de départ du déroulement (modifié lors d'une reprise après redémarrage)
         "x_depart": 1, "y_depart": 1, "gain_depart": 0.0, "budget_depart": None,
+        "malus": "aucun",   # aucun | nb | flou | nb_flou (appliqué aux images envoyées au candidat)
     }
 
 
@@ -10872,8 +10896,16 @@ async def _cx_envoyer_image(s: dict, x: int, y: int, budget: float, gain: float,
     chemin = s["images"].get((x, y))
     if chemin and os.path.exists(chemin):
         nom = os.path.basename(chemin)
+        modif = None
+        if s.get("malus", "aucun") != "aucun":
+            modif = await asyncio.to_thread(_cx_appliquer_malus, chemin, s["malus"])
+        if modif:
+            octets, nom = modif
+            fichier = discord.File(io.BytesIO(octets), filename=nom)
+        else:
+            fichier = discord.File(chemin, filename=nom)
         embed.set_image(url=f"attachment://{nom}")
-        msg = await channel.send(embed=embed, file=discord.File(chemin, filename=nom), view=vue)
+        msg = await channel.send(embed=embed, file=fichier, view=vue)
     else:
         embed.description += f"\n⚠️ *Image C{x}-{y} introuvable.*"
         msg = await channel.send(embed=embed, view=vue)
@@ -11033,19 +11065,27 @@ async def _cx_runner(s: dict):
 @app_commands.describe(
     action="Que faire dans ce salon ?",
     candidat="Le candidat qui joue (obligatoire pour démarrer)",
-    forcer="Démarrer même si des images CX-Y sont introuvables"
+    forcer="Démarrer même si des images CX-Y sont introuvables",
+    malus="Malus visuel sur les images du candidat (par défaut : aucun)"
 )
 @app_commands.choices(action=[
     app_commands.Choice(name="▶️ Démarrer (poste les règles)", value="demarrer"),
     app_commands.Choice(name="📋 Voir les réponses (en cours ou dernière épreuve)", value="reponses"),
     app_commands.Choice(name="🛑 Arrêter (récap partiel)", value="arreter"),
 ])
+@app_commands.choices(malus=[
+    app_commands.Choice(name="Aucun malus", value="aucun"),
+    app_commands.Choice(name="⚫ Images en noir et blanc", value="nb"),
+    app_commands.Choice(name="🌫️ Images floutées", value="flou"),
+    app_commands.Choice(name="⚫🌫️ Noir et blanc + flou", value="nb_flou"),
+])
 @app_commands.check(est_orga_ou_admin)
 async def connexion(
     interaction: discord.Interaction,
     action: app_commands.Choice[str],
     candidat: discord.Member = None,
-    forcer: bool = False
+    forcer: bool = False,
+    malus: app_commands.Choice[str] = None
 ):
     cid = interaction.channel_id
     act = action.value if isinstance(action, app_commands.Choice) else action
@@ -11116,12 +11156,16 @@ async def connexion(
         return
 
     s = _cx_nouvelle_session(cid, interaction.channel, candidat.id, images)
+    s["malus"] = (malus.value if isinstance(malus, app_commands.Choice) else malus) or "aucun"
     SESSIONS_CONNEXION[cid] = s
     msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat),
                                                 view=ConnexionDemarrerVue(s))
     s["msg_id"] = getattr(msg_regles, "id", None)
     connexion_sauvegarder()
     msg = f"✅ Règles envoyées à {candidat.mention} : l'épreuve démarre quand il clique sur **Lancer l'épreuve**."
+    libelles = {"nb": "⚫ noir et blanc", "flou": "🌫️ flou", "nb_flou": "⚫🌫️ noir et blanc + flou"}
+    if s["malus"] in libelles:
+        msg += f"\n⚠️ **Malus actif** : images en {libelles[s['malus']]} pour ce candidat (il n'en est pas informé dans les règles)."
     if manquantes:
         msg += f"\n⚠️ {len(manquantes)} image(s) manquante(s) : {', '.join(manquantes[:30])}"
     if not bot.get_channel(CHAN_LOGS_ORGA_ID):
