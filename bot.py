@@ -10476,6 +10476,7 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
 CONNEXION_NB_ENIGMES = 10
 CONNEXION_NB_IMAGES = 5
 CONNEXION_SEC_PAR_IMAGE = 30
+CONNEXION_SEC_PAR_IMAGE_MALUS = 20   # malus « temps réduit » : 20 s par image au lieu de 30
 CONNEXION_SEC_SAISIE = 10       # temps pour écrire la réponse après avoir cliqué sur « Donner ma réponse »
 CONNEXION_GRACE_SAISIE = 1.5    # tolérance (latence Discord) sur l'envoi de la réponse, non affichée
 CONNEXION_MIN_REPRISE = 15      # après un redémarrage : temps minimum laissé sur l'image en cours
@@ -10491,7 +10492,7 @@ _CONNEXION_REPRIS = False
 
 _CX_CHAMPS_SAUVEGARDE = (
     "salon", "uid", "etat", "enigme", "image", "budget", "deadline_nominal", "gain", "acc",
-    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente", "malus",
+    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente", "malus", "sec_image",
 )
 
 
@@ -10605,7 +10606,11 @@ def connexion_sauvegarder():
         print(f"⚠️ Sauvegarde Connexion impossible : {e}")
 
 
-def _cx_appliquer_malus(chemin: str, malus: str):
+CONNEXION_IMAGES_FLOUTEES = (1, 3)   # le flou ne touche que les images 1 et 3 de chaque énigme
+CONNEXION_FLOU_DIVISEUR = 110        # rayon du flou = plus grand côté / ce nombre (plus grand = moins flou)
+
+
+def _cx_appliquer_malus(chemin: str, malus: str, y: int = 0):
     """Renvoie (octets, nom_de_fichier) de l'image avec le malus (noir et blanc / flou). None si impossible."""
     try:
         with Image.open(chemin) as im:
@@ -10618,8 +10623,8 @@ def _cx_appliquer_malus(chemin: str, malus: str):
         img = fond
         if malus in ("nb", "nb_flou"):
             img = img.convert("L").convert("RGB")
-        if malus in ("flou", "nb_flou"):
-            img = img.filter(ImageFilter.GaussianBlur(radius=max(4, max(img.size) / 45)))
+        if malus in ("flou", "nb_flou") and y in CONNEXION_IMAGES_FLOUTEES:
+            img = img.filter(ImageFilter.GaussianBlur(radius=max(2, max(img.size) / CONNEXION_FLOU_DIVISEUR)))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=88)
         return buf.getvalue(), "image.jpg"
@@ -10637,6 +10642,7 @@ def _cx_nouvelle_session(cid, channel, uid, images) -> dict:
         "restant_au_clic": 0.0, "fenetre_fin": 0.0, "msg_id": None, "reponse_en_attente": None,
         # point de départ du déroulement (modifié lors d'une reprise après redémarrage)
         "x_depart": 1, "y_depart": 1, "gain_depart": 0.0, "budget_depart": None,
+        "sec_image": None,   # durée par image ; None = normale (30 s), 20 s si malus « temps réduit »
         "malus": "aucun",   # aucun | nb | flou | nb_flou (appliqué aux images envoyées au candidat)
     }
 
@@ -10722,8 +10728,8 @@ async def _cx_reprendre_session(s: dict):
 
 
 # ---------------------------------------------------------------- règles
-def connexion_regles_embed(candidat) -> "discord.Embed":
-    sec = CONNEXION_SEC_PAR_IMAGE
+def connexion_regles_embed(candidat, sec: int = None) -> "discord.Embed":
+    sec = int(sec or CONNEXION_SEC_PAR_IMAGE)
     ex_next = 10
     ex_total = sec + (sec - ex_next)
     pts_max = CONNEXION_NB_ENIGMES * max(CONNEXION_POINTS.values())
@@ -10898,7 +10904,7 @@ async def _cx_envoyer_image(s: dict, x: int, y: int, budget: float, gain: float,
         nom = os.path.basename(chemin)
         modif = None
         if s.get("malus", "aucun") != "aucun":
-            modif = await asyncio.to_thread(_cx_appliquer_malus, chemin, s["malus"])
+            modif = await asyncio.to_thread(_cx_appliquer_malus, chemin, s["malus"], y)
         if modif:
             octets, nom = modif
             fichier = discord.File(io.BytesIO(octets), filename=nom)
@@ -10992,7 +10998,7 @@ async def _cx_runner(s: dict):
 
             for y in range(y0 if x == x0 else 1, CONNEXION_NB_IMAGES + 1):
                 reprise = (x == x0 and y == y0 and budget0 is not None)
-                budget = budget0 if reprise else CONNEXION_SEC_PAR_IMAGE + bonus
+                budget = budget0 if reprise else (s.get("sec_image") or CONNEXION_SEC_PAR_IMAGE) + bonus
                 msg = await _cx_envoyer_image(s, x, y, budget, 0.0 if reprise else bonus,
                                               note="🔄 *Reprise après redémarrage.*" if reprise else note)
                 note = None
@@ -11066,7 +11072,8 @@ async def _cx_runner(s: dict):
     action="Que faire dans ce salon ?",
     candidat="Le candidat qui joue (obligatoire pour démarrer)",
     forcer="Démarrer même si des images CX-Y sont introuvables",
-    malus="Malus visuel sur les images du candidat (par défaut : aucun)"
+    malus="Malus visuel sur les images du candidat (par défaut : aucun)",
+    temps_reduit="Malus temps : 20 s par image au lieu de 30"
 )
 @app_commands.choices(action=[
     app_commands.Choice(name="▶️ Démarrer (poste les règles)", value="demarrer"),
@@ -11076,8 +11083,8 @@ async def _cx_runner(s: dict):
 @app_commands.choices(malus=[
     app_commands.Choice(name="Aucun malus", value="aucun"),
     app_commands.Choice(name="⚫ Images en noir et blanc", value="nb"),
-    app_commands.Choice(name="🌫️ Images floutées", value="flou"),
-    app_commands.Choice(name="⚫🌫️ Noir et blanc + flou", value="nb_flou"),
+    app_commands.Choice(name="🌫️ Images 1 et 3 légèrement floutées", value="flou"),
+    app_commands.Choice(name="⚫🌫️ Noir et blanc + flou (1 et 3)", value="nb_flou"),
 ])
 @app_commands.check(est_orga_ou_admin)
 async def connexion(
@@ -11085,7 +11092,8 @@ async def connexion(
     action: app_commands.Choice[str],
     candidat: discord.Member = None,
     forcer: bool = False,
-    malus: app_commands.Choice[str] = None
+    malus: app_commands.Choice[str] = None,
+    temps_reduit: bool = False
 ):
     cid = interaction.channel_id
     act = action.value if isinstance(action, app_commands.Choice) else action
@@ -11157,13 +11165,17 @@ async def connexion(
 
     s = _cx_nouvelle_session(cid, interaction.channel, candidat.id, images)
     s["malus"] = (malus.value if isinstance(malus, app_commands.Choice) else malus) or "aucun"
+    if temps_reduit:
+        s["sec_image"] = CONNEXION_SEC_PAR_IMAGE_MALUS
     SESSIONS_CONNEXION[cid] = s
-    msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat),
+    msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat, s["sec_image"]),
                                                 view=ConnexionDemarrerVue(s))
     s["msg_id"] = getattr(msg_regles, "id", None)
     connexion_sauvegarder()
     msg = f"✅ Règles envoyées à {candidat.mention} : l'épreuve démarre quand il clique sur **Lancer l'épreuve**."
-    libelles = {"nb": "⚫ noir et blanc", "flou": "🌫️ flou", "nb_flou": "⚫🌫️ noir et blanc + flou"}
+    libelles = {"nb": "⚫ noir et blanc", "flou": "🌫️ flou (images 1 et 3)", "nb_flou": "⚫🌫️ noir et blanc + flou sur les images 1 et 3"}
+    if temps_reduit:
+        msg += f"\n⏱️ **Malus temps** : {CONNEXION_SEC_PAR_IMAGE_MALUS} s par image au lieu de {CONNEXION_SEC_PAR_IMAGE} s (indiqué dans les règles)."
     if s["malus"] in libelles:
         msg += f"\n⚠️ **Malus actif** : images en {libelles[s['malus']]} pour ce candidat (il n'en est pas informé dans les règles)."
     if manquantes:
