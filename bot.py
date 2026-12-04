@@ -10469,7 +10469,9 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
 #  - « Donner ma réponse » : 10 s pour écrire (le chrono de l'image est en pause). Rien d'écrit = image
 #    suivante directement (comme un Next). UNE SEULE réponse par énigme : elle est définitive.
 # L'état est sauvegardé dans connexion_sessions.json : si le bot redémarre, l'épreuve reprend où elle en était.
-# À la fin : récapitulatif des réponses (salon + logs orgas).
+# Chaque réponse est envoyée aux logs orgas dès qu'elle est donnée ; récapitulatif final (salon + logs orgas) ;
+# historique permanent dans connexion_resultats.json ; /connexion action:Voir les réponses pour les consulter.
+# Points si la réponse est bonne : 10 (image 1), 7, 5, 3, 1 (image 5).
 # ========================================================
 CONNEXION_NB_ENIGMES = 10
 CONNEXION_NB_IMAGES = 5
@@ -10478,7 +10480,9 @@ CONNEXION_SEC_SAISIE = 10       # temps pour écrire la réponse après avoir cl
 CONNEXION_GRACE_SAISIE = 1.5    # tolérance (latence Discord) sur l'envoi de la réponse, non affichée
 CONNEXION_MIN_REPRISE = 15      # après un redémarrage : temps minimum laissé sur l'image en cours
 CONNEXION_MARGE_ENVOI = 1.0     # secondes ajoutées au chrono pour laisser le temps à l'image de s'afficher
-CONNEXION_FICHIER = "connexion_sessions.json"
+CONNEXION_FICHIER = "connexion_sessions.json"          # état des épreuves EN COURS (vidé à la fin)
+CONNEXION_ARCHIVE = "connexion_resultats.json"         # historique permanent des réponses (jamais vidé)
+CONNEXION_POINTS = {1: 10, 2: 7, 3: 5, 4: 3, 5: 1}     # points si la réponse est bonne, selon l'image où elle est donnée
 CONNEXION_EXTENSIONS = (".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp", ".avif")
 CONNEXION_MOTIF = re.compile(r"^c(\d+)-(\d+)\.([a-z0-9]+)$", re.IGNORECASE)
 SESSIONS_CONNEXION = {}         # {salon_id: session}
@@ -10533,6 +10537,58 @@ async def _cx_retirer_boutons(msg):
         await msg.edit(view=None)
     except Exception:
         pass
+
+
+def _cx_points(image) -> int:
+    return CONNEXION_POINTS.get(image or 0, 0)
+
+
+def _cx_points_texte() -> str:
+    morceaux = []
+    for k in sorted(CONNEXION_POINTS):
+        v = CONNEXION_POINTS[k]
+        morceaux.append(f"**{k}{'re' if k == 1 else 'e'} image : {v} pt{'s' if v > 1 else ''}**")
+    return " · ".join(morceaux)
+
+
+def connexion_archiver(s: dict, interrompue: bool):
+    """Ajoute l'épreuve (réponses, temps) à l'historique permanent connexion_resultats.json."""
+    try:
+        try:
+            with open(CONNEXION_ARCHIVE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (FileNotFoundError, ValueError):
+            data = []
+        data.append({
+            "date": datetime.datetime.now().isoformat(timespec="seconds"),
+            "salon": s["salon"], "salon_nom": getattr(s.get("channel"), "name", None),
+            "uid": s["uid"], "interrompue": bool(interrompue), "resultats": s["resultats"],
+        })
+        tmp = CONNEXION_ARCHIVE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONNEXION_ARCHIVE)
+    except Exception as e:
+        print(f"⚠️ Archivage Connexion impossible : {e}")
+
+
+async def _cx_log_reponse(s: dict, x: int, y: int, texte: str, recuperee: bool = False):
+    """Envoie la réponse aux logs orgas tout de suite (sans attendre la fin de l'épreuve)."""
+    try:
+        salon_logs = bot.get_channel(CHAN_LOGS_ORGA_ID)
+        if not salon_logs:
+            print("⚠️ Salon des logs orgas introuvable : réponse Connexion non envoyée en direct.")
+            return
+        rep_txt = discord.utils.escape_markdown(str(texte))[:300]
+        pts = _cx_points(y)
+        await salon_logs.send(embed=discord.Embed(
+            title=f"💡 Connexion — énigme {x}/{CONNEXION_NB_ENIGMES}" + (" (récupérée après redémarrage)" if recuperee else ""),
+            description=(f"👤 <@{s['uid']}> · #{getattr(s['channel'], 'name', s['salon'])}\n"
+                         f"« {rep_txt} »\n"
+                         f"📍 Donnée à l'**image {y}/{CONNEXION_NB_IMAGES}** → **{pts} pt{'s' if pts > 1 else ''}** si la réponse est bonne"),
+            color=discord.Color.blue()))
+    except Exception as e:
+        print(f"⚠️ Log orga Connexion impossible : {e}")
 
 
 # ---------------------------------------------------------------- sauvegarde / reprise
@@ -10619,6 +10675,7 @@ async def _cx_reprendre_session(s: dict):
     if s.get("reponse_en_attente") and len(s["resultats"]) < s["enigme"]:
         s["resultats"].append({"enigme": s["enigme"], "statut": "propose", "proposition": s["reponse_en_attente"],
                                "image": s["image"] or 1, "temps": s["acc"]})
+        _cx_arriere_plan(_cx_log_reponse(s, s["enigme"], s["image"] or 1, s["reponse_en_attente"], recuperee=True))
     s["reponse_en_attente"] = None
     if len(s["resultats"]) >= s["enigme"]:
         # l'énigme sauvegardée était déjà terminée : on repart sur la suivante
@@ -10645,12 +10702,16 @@ def connexion_regles_embed(candidat) -> "discord.Embed":
     sec = CONNEXION_SEC_PAR_IMAGE
     ex_next = 10
     ex_total = sec + (sec - ex_next)
+    pts_max = CONNEXION_NB_ENIGMES * max(CONNEXION_POINTS.values())
     return discord.Embed(
         title="🧩 ÉPREUVE CONNEXION — LES RÈGLES",
         description=(
             f"{candidat.mention}, lis bien les règles avant de te lancer.\n\n"
-            f"**🎯 But :** pour chaque énigme, **{CONNEXION_NB_IMAGES} images** ont un point commun. "
-            "Trouve le **lien** entre elles !\n\n"
+            f"**🎯 But :** pour chaque énigme, tu découvres **{CONNEXION_NB_IMAGES} images**. "
+            f"Les **{CONNEXION_NB_IMAGES - 1} premières** ont un point commun : trouve le **lien** entre elles !\n"
+            f"💡 La **{CONNEXION_NB_IMAGES}e et dernière image est un indice** : elle donne une indication sur le lien entre les "
+            f"{CONNEXION_NB_IMAGES - 1} premières.\n"
+            "✍️ **La réponse est une phrase** (pas un simple mot) : écris le lien sous forme de phrase.\n\n"
             "**📋 Déroulement**\n"
             f"1️⃣ Il y a **{CONNEXION_NB_ENIGMES} énigmes**. Pour chacune, les images arrivent **une par une** "
             f"(jusqu'à {CONNEXION_NB_IMAGES}).\n"
@@ -10664,6 +10725,10 @@ def connexion_regles_embed(candidat) -> "discord.Embed":
             "4️⃣ **Une seule réponse possible par énigme.** Dès qu'elle est envoyée, elle est **définitive** et l'énigme suivante démarre aussitôt. "
             "(Une fenêtre laissée vide ne compte pas comme réponse.)\n"
             f"5️⃣ Sans réponse, l'énigme se termine après la {CONNEXION_NB_IMAGES}e image.\n\n"
+            "**🏆 Points** (uniquement si ta réponse est bonne)\n"
+            f"• {_cx_points_texte()}\n"
+            "• Ce qui compte, c'est l'image sur laquelle tu cliques sur **Donner ma réponse** : plus tu devines tôt, plus tu marques !\n"
+            f"• Mauvaise réponse ou pas de réponse : **0 pt**. Maximum : **{pts_max} points**.\n\n"
             "**⏱️ Chrono**\n"
             f"• Tu as **{sec} secondes par image**. Au bout de {sec} s, l'image suivante arrive **automatiquement**.\n"
             f"• **Next = temps gagné** : le temps non utilisé s'ajoute à l'image suivante. "
@@ -10838,11 +10903,14 @@ async def _cx_attendre(s: dict, accepte, deadline: float):
 def connexion_recap_embed(s: dict, interrompue: bool) -> "discord.Embed":
     lignes = []
     total = 0.0
+    points_possibles = 0
     for r in s["resultats"]:
         total += r["temps"]
         if r["statut"] == "propose":
             rep = discord.utils.escape_markdown(str(r["proposition"]))[:150]
-            txt = f"💡 « {rep} » *(image {r['image']}/{CONNEXION_NB_IMAGES})*"
+            pts = _cx_points(r["image"])
+            points_possibles += pts
+            txt = f"💡 « {rep} » *(image {r['image']}/{CONNEXION_NB_IMAGES} · {pts} pt{'s' if pts > 1 else ''} si bonne)*"
         elif r["statut"] == "passee":
             txt = "⏭️ Passée, sans réponse"
         else:
@@ -10854,12 +10922,14 @@ def connexion_recap_embed(s: dict, interrompue: bool) -> "discord.Embed":
     return discord.Embed(
         title=titre,
         description=(f"👤 Candidat : <@{s['uid']}>\n\n" + "\n".join(lignes)
-                     + f"\n\n⏱️ **Temps total de jeu : {_cx_duree(total)}**")[:4000],
+                     + f"\n\n🏆 **Points si toutes les réponses données sont bonnes : {points_possibles}**"
+                     + f"\n⏱️ **Temps total de jeu : {_cx_duree(total)}**")[:4000],
         color=discord.Color.red() if interrompue else discord.Color.gold()
     )
 
 
 async def _cx_envoyer_recap(s: dict, interrompue: bool):
+    connexion_archiver(s, interrompue)
     embed = connexion_recap_embed(s, interrompue)
     try:
         await s["channel"].send(embed=embed)
@@ -10910,6 +10980,7 @@ async def _cx_runner(s: dict):
                     _cx_arriere_plan(_cx_retirer_boutons(msg))
                     if soumis is not None:
                         res.update(statut="propose", proposition=soumis[3], image=y)
+                        _cx_arriere_plan(_cx_log_reponse(s, x, y, soumis[3]))
                         break
                     bonus = restant                      # rien écrit : image suivante directement, comme un Next
                     res["statut"] = "passee"
@@ -10957,7 +11028,7 @@ async def _cx_runner(s: dict):
 
 @bot.tree.command(
     name="connexion",
-    description="(Orga) Épreuve Connexion : démarrer pour un candidat (règles + bouton), ou arrêter."
+    description="(Orga) Épreuve Connexion : démarrer pour un candidat, voir les réponses, ou arrêter."
 )
 @app_commands.describe(
     action="Que faire dans ce salon ?",
@@ -10966,6 +11037,7 @@ async def _cx_runner(s: dict):
 )
 @app_commands.choices(action=[
     app_commands.Choice(name="▶️ Démarrer (poste les règles)", value="demarrer"),
+    app_commands.Choice(name="📋 Voir les réponses (en cours ou dernière épreuve)", value="reponses"),
     app_commands.Choice(name="🛑 Arrêter (récap partiel)", value="arreter"),
 ])
 @app_commands.check(est_orga_ou_admin)
@@ -10977,6 +11049,30 @@ async def connexion(
 ):
     cid = interaction.channel_id
     act = action.value if isinstance(action, app_commands.Choice) else action
+
+    if act == "reponses":
+        s = SESSIONS_CONNEXION.get(cid)
+        if s:
+            embed = connexion_recap_embed(s, False)
+            embed.title = "📋 RÉPONSES — ÉPREUVE CONNEXION (EN COURS)"
+            if s["etat"] == "en_cours":
+                embed.description += f"\n\n▶️ En cours : énigme {s['enigme']}/{CONNEXION_NB_ENIGMES}, image {s['image']}/{CONNEXION_NB_IMAGES}"
+            else:
+                embed.description += "\n\n⏳ En attente du lancement par le candidat."
+        else:
+            try:
+                with open(CONNEXION_ARCHIVE, "r", encoding="utf-8") as f:
+                    archives = [e for e in json.load(f) if e.get("salon") == cid]
+            except (FileNotFoundError, ValueError):
+                archives = []
+            if not archives:
+                await interaction.response.send_message("ℹ️ Aucune épreuve Connexion enregistrée pour ce salon.", ephemeral=True)
+                return
+            e = archives[-1]
+            embed = connexion_recap_embed({"resultats": e["resultats"], "uid": e["uid"]}, e.get("interrompue", False))
+            embed.title = f"📋 RÉPONSES — DERNIÈRE ÉPREUVE CONNEXION ({e['date'].replace('T', ' ')})"
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
 
     if act == "arreter":
         s = SESSIONS_CONNEXION.pop(cid, None)
@@ -11028,6 +11124,9 @@ async def connexion(
     msg = f"✅ Règles envoyées à {candidat.mention} : l'épreuve démarre quand il clique sur **Lancer l'épreuve**."
     if manquantes:
         msg += f"\n⚠️ {len(manquantes)} image(s) manquante(s) : {', '.join(manquantes[:30])}"
+    if not bot.get_channel(CHAN_LOGS_ORGA_ID):
+        msg += ("\n⚠️ **Salon des logs orgas introuvable** (`CHAN_LOGS_ORGA_ID`) : les réponses ne seront pas envoyées en direct. "
+                "Tu pourras toujours les voir avec `/connexion action:Voir les réponses`.")
     await interaction.followup.send(msg, ephemeral=True)
 
 
