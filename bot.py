@@ -10476,6 +10476,7 @@ async def tir(interaction: discord.Interaction, direction: app_commands.Choice[s
 CONNEXION_NB_ENIGMES = 10
 CONNEXION_NB_IMAGES = 5
 CONNEXION_SEC_PAR_IMAGE = 30
+CONNEXION_BONUS_AVANTAGE = 10         # avantage « indice en 4e » : +10 s par image
 CONNEXION_SEC_PAR_IMAGE_MALUS = 20   # malus « temps réduit » : 20 s par image au lieu de 30
 CONNEXION_SEC_SAISIE = 10       # temps pour écrire la réponse après avoir cliqué sur « Donner ma réponse »
 CONNEXION_GRACE_SAISIE = 1.5    # tolérance (latence Discord) sur l'envoi de la réponse, non affichée
@@ -10492,7 +10493,7 @@ _CONNEXION_REPRIS = False
 
 _CX_CHAMPS_SAUVEGARDE = (
     "salon", "uid", "etat", "enigme", "image", "budget", "deadline_nominal", "gain", "acc",
-    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente", "malus", "sec_image",
+    "phase", "restant_au_clic", "fenetre_fin", "propose", "msg_id", "resultats", "reponse_en_attente", "malus", "sec_image", "inverse_45",
 )
 
 
@@ -10643,6 +10644,7 @@ def _cx_nouvelle_session(cid, channel, uid, images) -> dict:
         # point de départ du déroulement (modifié lors d'une reprise après redémarrage)
         "x_depart": 1, "y_depart": 1, "gain_depart": 0.0, "budget_depart": None,
         "sec_image": None,   # durée par image ; None = normale (30 s), 20 s si malus « temps réduit »
+        "inverse_45": False,   # avantage : l'image 5 (indice) arrive en 4e position, l'image 4 en 5e
         "malus": "aucun",   # aucun | nb | flou | nb_flou (appliqué aux images envoyées au candidat)
     }
 
@@ -10728,8 +10730,9 @@ async def _cx_reprendre_session(s: dict):
 
 
 # ---------------------------------------------------------------- règles
-def connexion_regles_embed(candidat, sec: int = None) -> "discord.Embed":
+def connexion_regles_embed(candidat, sec: int = None, inverse_45: bool = False) -> "discord.Embed":
     sec = int(sec or CONNEXION_SEC_PAR_IMAGE)
+    n, n1 = CONNEXION_NB_IMAGES, CONNEXION_NB_IMAGES - 1
     ex_next = 10
     ex_total = sec + (sec - ex_next)
     pts_max = CONNEXION_NB_ENIGMES * max(CONNEXION_POINTS.values())
@@ -10739,8 +10742,14 @@ def connexion_regles_embed(candidat, sec: int = None) -> "discord.Embed":
             f"{candidat.mention}, lis bien les règles avant de te lancer.\n\n"
             f"**🎯 But :** pour chaque énigme, tu découvres **{CONNEXION_NB_IMAGES} images**. "
             f"Les **{CONNEXION_NB_IMAGES - 1} premières** ont un point commun : trouve le **lien** entre elles !\n"
-            f"💡 La **{CONNEXION_NB_IMAGES}e et dernière image est un indice** : elle donne une indication sur le lien entre les "
-            f"{CONNEXION_NB_IMAGES - 1} premières.\n"
+            + (
+                f"💡 La **{n}e et dernière image est un indice** : elle donne une indication sur le lien entre les {n1} premières.\n"
+                if not inverse_45 else
+                f"💡 Une des images est un **indice** : elle donne une indication sur le lien entre les {n1} autres.\n"
+                f"🎁 **Avantage :** l'**indice t'est donné en {n1}e position** (au lieu de la {n}e), "
+                f"et la {n}e et dernière image est l'une des {n1} images du lien. "
+                f"De plus, tu gagnes **+{CONNEXION_BONUS_AVANTAGE} secondes par image**.\n"
+            ) +
             "✍️ **La réponse est une phrase** (pas un simple mot) : écris le lien sous forme de phrase.\n\n"
             "**📋 Déroulement**\n"
             f"1️⃣ Il y a **{CONNEXION_NB_ENIGMES} énigmes**. Pour chacune, les images arrivent **une par une** "
@@ -10899,7 +10908,8 @@ async def _cx_envoyer_image(s: dict, x: int, y: int, budget: float, gain: float,
     embed.set_footer(text=f"Next = image suivante • Donner ma réponse = {CONNEXION_SEC_SAISIE} s pour écrire (une seule réponse par énigme)")
     vue = ConnexionImageVue(s, (x, y), derniere=(y == CONNEXION_NB_IMAGES))
 
-    chemin = s["images"].get((x, y))
+    y_fichier = {CONNEXION_NB_IMAGES - 1: CONNEXION_NB_IMAGES, CONNEXION_NB_IMAGES: CONNEXION_NB_IMAGES - 1}.get(y, y) if s.get("inverse_45") else y
+    chemin = s["images"].get((x, y_fichier))
     if chemin and os.path.exists(chemin):
         nom = os.path.basename(chemin)
         modif = None
@@ -11073,7 +11083,8 @@ async def _cx_runner(s: dict):
     candidat="Le candidat qui joue (obligatoire pour démarrer)",
     forcer="Démarrer même si des images CX-Y sont introuvables",
     malus="Malus visuel sur les images du candidat (par défaut : aucun)",
-    temps_reduit="Malus temps : 20 s par image au lieu de 30"
+    temps_reduit="Malus temps : 20 s par image au lieu de 30",
+    indice_en_4="Avantage : image 5 (indice) en 4e position, image 4 en 5e, et +10 s par image"
 )
 @app_commands.choices(action=[
     app_commands.Choice(name="▶️ Démarrer (poste les règles)", value="demarrer"),
@@ -11093,7 +11104,8 @@ async def connexion(
     candidat: discord.Member = None,
     forcer: bool = False,
     malus: app_commands.Choice[str] = None,
-    temps_reduit: bool = False
+    temps_reduit: bool = False,
+    indice_en_4: bool = False
 ):
     cid = interaction.channel_id
     act = action.value if isinstance(action, app_commands.Choice) else action
@@ -11167,8 +11179,11 @@ async def connexion(
     s["malus"] = (malus.value if isinstance(malus, app_commands.Choice) else malus) or "aucun"
     if temps_reduit:
         s["sec_image"] = CONNEXION_SEC_PAR_IMAGE_MALUS
+    s["inverse_45"] = bool(indice_en_4)
+    if indice_en_4:
+        s["sec_image"] = (s["sec_image"] or CONNEXION_SEC_PAR_IMAGE) + CONNEXION_BONUS_AVANTAGE
     SESSIONS_CONNEXION[cid] = s
-    msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat, s["sec_image"]),
+    msg_regles = await interaction.channel.send(content=candidat.mention, embed=connexion_regles_embed(candidat, s["sec_image"], s["inverse_45"]),
                                                 view=ConnexionDemarrerVue(s))
     s["msg_id"] = getattr(msg_regles, "id", None)
     connexion_sauvegarder()
@@ -11176,6 +11191,9 @@ async def connexion(
     libelles = {"nb": "⚫ noir et blanc", "flou": "🌫️ flou (images 1 et 3)", "nb_flou": "⚫🌫️ noir et blanc + flou sur les images 1 et 3"}
     if temps_reduit:
         msg += f"\n⏱️ **Malus temps** : {CONNEXION_SEC_PAR_IMAGE_MALUS} s par image au lieu de {CONNEXION_SEC_PAR_IMAGE} s (indiqué dans les règles)."
+    if indice_en_4:
+        msg += (f"\n🎁 **Avantage actif** : l'image 5 (indice) arrive en 4e position, l'image 4 en 5e, "
+                f"et +{CONNEXION_BONUS_AVANTAGE} s par image → {s['sec_image']} s par image (indiqué dans les règles).")
     if s["malus"] in libelles:
         msg += f"\n⚠️ **Malus actif** : images en {libelles[s['malus']]} pour ce candidat (il n'en est pas informé dans les règles)."
     if manquantes:
